@@ -154,6 +154,7 @@ object Names {
     fun provider(p: String) = when (p) {
         "claude-code" -> "Claude"
         "codex" -> "ChatGPT"
+        "antigravity" -> "Gemini"
         else -> p
     }
 

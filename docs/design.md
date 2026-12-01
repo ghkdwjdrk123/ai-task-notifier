@@ -13,6 +13,7 @@
 | 맥 서버 | `notifier serve`(LaunchAgent로 상시 실행). SQLite 하나에 세션·결정·답·사용량 |
 | Claude Code | 전역 훅으로 세션 상태 관측. `PermissionRequest` 훅이 질문·실행 권한을 폰 결정으로 올리고 맥 창과 동시에 기다려 먼저 온 답을 쓴다(6장 2c) |
 | Codex | 기록 파일(`~/.codex/sessions`)을 읽어 세션 상태·사용량 관측만 |
+| Gemini(Antigravity) | 전역 훅(`~/.gemini/config/hooks.json`)으로 대화 상태 관측만(아래 'Gemini 추가' 절) |
 | 사용량 | Claude는 `claude -p /usage`(모델 호출 없음) 5분마다, Codex는 기록 파일의 `rate_limits` |
 | 세션 상태 | 진행 중 · 결정 대기 · 입력 대기(맥에서 확인) · **지시 대기**(턴을 마치고 다음 지시를 기다림) · 유휴 · 완료·중단·실패 |
 | 기록 보관 | 끝난 결정(질문·실행 내용·답)은 하루, 끝난 세션은 일주일 뒤 삭제. 프롬프트·대화 내용은 저장하지 않는다 |
@@ -375,3 +376,18 @@ MVP 완료 조건: T01~T32(위 변경 포함) 통과, T31 실환경 통과, 동�
 | 바뀔 때 | 앱에서 이름을 바꾸면 다음 프롬프트·턴 종료 때 따라감(관측 시각은 그대로) |
 
 **사용량 새로고침**(2026-11-27, 앱 0.3.1): 사용자가 Claude Code의 사용량 초기화를 쓴 뒤 앱 값이 바로 안 바뀜(서버는 5분마다 읽음, 직전 읽기가 초기화 직전). 앱 '사용량 새로고침' → `POST /v1/usage/refresh` → 수집기가 바로 다시 읽음(직전 읽기에서 20초 뒤까지 미뤄 연타 방지). ChatGPT 사용량은 Codex 기록 파일에서 오므로 Codex를 쓸 때 갱신.
+
+### Gemini(Antigravity) 추가(2026-12-01)
+
+사용자가 Google AI Pro를 구독. Claude·ChatGPT처럼 맥미니에 데스크톱 앱을 두고 폰에서 원격으로 쓰려 함. 조사 결과(공식 문서 antigravity.google/docs):
+
+| 항목 | 결과 |
+|---|---|
+| 도구 | AI Pro용 Gemini CLI는 2026-06-18 Antigravity CLI(`agy`)로 바뀜. 데스크톱은 Antigravity 앱 |
+| 폰에서 원격 | 공식 원격 제어: 앱 설정 > Application > Enable Remote Control, 폰은 antigravity.google.com(같은 계정, 홈 화면 추가 시 푸시). 대화 보기·새 작업·계획 검토. 앱 모드에서 권한·질문 답하기는 문서에 없음 |
+| 훅 | 앱·CLI 공통 `~/.gemini/config/hooks.json`(작업 공간 `.agents/hooks.json`). 이벤트 `SessionStart`·`PreToolUse`·`PostToolUse`·`PreInvocation`·`PostInvocation`·`Stop`. 입력은 camelCase(`conversationId`, `workspacePaths`, `hookEventName`, Stop의 `terminationReason`·`fullyIdle`), timeout 초 단위 기본 30 |
+| 사용량 | 공식으로는 앱 설정 > Models, CLI `/usage`(대화형)뿐. 숫자를 읽는 내부 통로는 비공식이고, 포럼 답변상 개인 구독의 무인 자동 요청은 지원 대상이 아님 → 넣지 않음 |
+
+구현(앱 0.3.2): 제공자 이름 `antigravity`(폰 표시 "Gemini"). `notifier hook antigravity`가 `SessionStart`(유휴 등록)·`PreInvocation`(진행 중)·`Stop`(지시 대기. `fullyIdle` false면 이미 진행 중일 때만 진행 중 유지)만 반영하고 표준 출력에 늘 `{}`를 쓴다(결정 필드 없음 = 실행에 관여하지 않음). 진행 중 대화의 `PreInvocation`은 쓰지 않다가 10분이 지나면 관측 시각만 갱신해, 3시간 넘게 도는 작업이 유휴로 정리되지 않게 한다. `PreToolUse`는 `decision`이 필수라 쓰지 않는다. 제목은 작업 공간 폴더 이름, `lastUserInput`(프롬프트)은 읽지 않는다. 끝 이벤트가 없어 지시 대기·유휴 대화는 기존 규칙대로 하루 뒤 목록에서 빠진다.
+
+실기 확인할 것: 앱에서 훅이 실제로 불리는지와 입력 모양, 폰 원격 제어로 시작한 대화에도 훅이 도는지, 질문(`ask_question`)이나 권한 대기 때 `Stop`이 오는지, 빈 결정 `{}`가 아무 영향이 없는지.

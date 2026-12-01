@@ -222,3 +222,146 @@ async fn session_title_follows_transcript_custom_title() {
     // 제목 기록이 없으면 폴더 이름
     assert_eq!(collect::transcript_title(&dir.path().join("없음.jsonl")), None);
 }
+
+fn ag_hook(ev: &str, extra: serde_json::Value) -> String {
+    let mut v = serde_json::json!({
+        "conversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587",
+        "cwd": "/Users/x/work/ignored",
+        "workspacePaths": ["/Users/x/work/gem-app"],
+        "hookEventName": ev,
+        "modelName": "gemini-test",
+    });
+    if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+        o.extend(e.clone());
+    }
+    v.to_string()
+}
+
+#[tokio::test]
+async fn antigravity_hooks_drive_session_state() {
+    let h = harness().await;
+    let svc = &h.svc;
+    let sid = "ec33ebf9-0cba-4100-8142-c61503f6c587";
+    let state = || async {
+        let b = svc
+            .session_brief(collect::ANTIGRAVITY, sid)
+            .await
+            .unwrap()
+            .unwrap();
+        (b.state, b.title)
+    };
+    // 대화 시작 → 작업 공간 폴더 이름으로 유휴 등록
+    collect::run_antigravity_hook(svc, &ag_hook("SessionStart", serde_json::json!({})))
+        .await
+        .unwrap();
+    assert_eq!(state().await, (SessionState::Idle, "gem-app".to_string()));
+    // 모델 호출 → 진행 중. 프롬프트는 저장하지 않는다
+    collect::run_antigravity_hook(
+        svc,
+        &ag_hook("PreInvocation", serde_json::json!({"invocationNum": 1, "lastUserInput": "비밀 프롬프트"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state().await.0, SessionState::Running);
+    // 같은 턴의 다음 호출은 DB에 쓰지 않는다(이벤트 기록도 늘지 않음)
+    let keys = event_key_count(svc).await;
+    collect::run_antigravity_hook(
+        svc,
+        &ag_hook("PreInvocation", serde_json::json!({"invocationNum": 2})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(event_key_count(svc).await, keys);
+    // 10분이 지나면 관측 시각만 갱신한다(오래 도는 작업이 정리에 걸리지 않게)
+    let before = svc.session_brief(collect::ANTIGRAVITY, sid).await.unwrap().unwrap().updated_at;
+    h.clock.advance(11 * 60_000);
+    collect::run_antigravity_hook(
+        svc,
+        &ag_hook("PreInvocation", serde_json::json!({"invocationNum": 3})),
+    )
+    .await
+    .unwrap();
+    let b = svc.session_brief(collect::ANTIGRAVITY, sid).await.unwrap().unwrap();
+    assert_eq!((b.state, b.updated_at), (SessionState::Running, before + 11 * 60_000));
+    // 남은 작업이 있는 멈춤은 계속 진행 중
+    collect::run_antigravity_hook(
+        svc,
+        &ag_hook("Stop", serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": false})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state().await.0, SessionState::Running);
+    // 완전히 멈춤 → 지시 대기
+    collect::run_antigravity_hook(
+        svc,
+        &ag_hook("Stop", serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state().await.0, SessionState::AwaitingInput);
+    // 지시 대기 뒤의 fullyIdle=false Stop만으로는 진행 중으로 되살리지 않는다
+    collect::run_antigravity_hook(
+        svc,
+        &ag_hook("Stop", serde_json::json!({"fullyIdle": false})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state().await.0, SessionState::AwaitingInput);
+    // 다른 이벤트·ID 없는 입력은 무시(이벤트 기록도 늘지 않음)
+    let keys = event_key_count(svc).await;
+    collect::run_antigravity_hook(svc, &ag_hook("PostToolUse", serde_json::json!({})))
+        .await
+        .unwrap();
+    collect::run_antigravity_hook(svc, r#"{"hookEventName":"Stop"}"#)
+        .await
+        .unwrap();
+    collect::run_antigravity_hook(svc, &ag_hook("PreToolUse", serde_json::json!({})))
+        .await
+        .unwrap();
+    assert_eq!(event_key_count(svc).await, keys);
+    // 프롬프트 내용이 DB의 어느 표에도 남지 않는다
+    let tables: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .fetch_all(svc.pool())
+            .await
+            .unwrap();
+    for t in tables {
+        use sqlx::Row;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT * FROM \"{t}\"")))
+            .fetch_all(svc.pool())
+            .await
+            .unwrap();
+        for r in rows {
+            for i in 0..r.len() {
+                let text = r.try_get::<Option<String>, _>(i).ok().flatten().unwrap_or_default();
+                assert!(!text.contains("비밀"), "{t}에 프롬프트가 남음");
+            }
+        }
+    }
+}
+
+async fn event_key_count(svc: &ai_task_notifier::service::Service) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM event_keys")
+        .fetch_one(svc.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn antigravity_hook_registers_unseen_conversation_running() {
+    let h = harness().await;
+    let svc = &h.svc;
+    // 훅을 켜기 전에 시작한 대화: 처음 본 것이 모델 호출이어도 폴더 이름으로 진행 중 등록
+    collect::run_antigravity_hook(
+        svc,
+        &ag_hook("PreInvocation", serde_json::json!({"workspacePaths": [], "cwd": "/Users/x/work/from-cwd"})),
+    )
+    .await
+    .unwrap();
+    let b = svc
+        .session_brief(collect::ANTIGRAVITY, "ec33ebf9-0cba-4100-8142-c61503f6c587")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((b.state, b.title.as_str()), (SessionState::Running, "from-cwd"));
+}

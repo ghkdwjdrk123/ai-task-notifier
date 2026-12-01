@@ -1,6 +1,6 @@
 # ai-task-notifier
 
-맥에서 여러 개 돌려 둔 AI 코딩 에이전트(Claude Code, 이후 Codex) 세션의 **진행 상황·결정 요청·구독 사용량**을 휴대폰(Android) 알림창에 **상시 표시**하고, 누르면 결정 요청에 답해 원래 세션이 이어지게 하는 개인용 도구입니다. 푸시는 쓰지 않습니다.
+맥에서 여러 개 돌려 둔 AI 코딩 에이전트(Claude Code, Codex, Gemini의 Antigravity) 세션의 **진행 상황·결정 요청·구독 사용량**을 휴대폰(Android) 알림창에 **상시 표시**하고, 누르면 결정 요청에 답해 원래 세션이 이어지게 하는 개인용 도구입니다. 푸시는 쓰지 않습니다.
 
 ```
 맥: 에이전트 세션 ──질문·상태·사용량──▶ notifier 서버 ◀──실시간 스트림(SSE, Tailscale HTTPS)── 폰 앱: 상시 알림
@@ -11,7 +11,7 @@
 
 ## 상태
 
-**실제 Claude Code·Codex의 세션 상태(진행·결정 대기·지시 대기)와 구독 사용량을 폰 상시 알림에 보여 주고, Claude Code의 질문·실행 권한에는 폰에서 답할 수 있습니다**(맥 화면과 먼저 답한 쪽이 쓰임). Codex는 관측만 합니다.
+**실제 Claude Code·Codex의 세션 상태(진행·결정 대기·지시 대기)와 구독 사용량을 폰 상시 알림에 보여 주고, Claude Code의 질문·실행 권한에는 폰에서 답할 수 있습니다**(맥 화면과 먼저 답한 쪽이 쓰임). Codex는 관측만 합니다. Gemini(Google Antigravity 앱·CLI)는 세션 상태 관측을 준비해 두었습니다(실기 확인 전).
 
 | 단계 | 내용 | 상태 |
 |---|---|---|
@@ -22,6 +22,7 @@
 | 2c | 폰에서 보낸 답을 실제 Claude Code 세션에 넣기(질문·실행 권한) | 완료(Codex는 관측만) |
 | 2d | '지시 대기' 상태(턴을 마치고 다음 지시를 기다리는 세션) | 완료 |
 | 3 | Codex 연동, 동시 작업 | 관측만 완료(Codex에 폰으로 답하는 공식 경로 없음) |
+| 3b | Gemini(Antigravity) 세션 관측 | 구현 완료, 앱 설치 뒤 실기 확인 예정 |
 | 4 | 외부 접속·알림 안정성 측정, 기록 정리 | 기록 정리·등록 시도 제한 완료, 실기 측정 예정 |
 
 자세한 요구사항, 상태 모델, 인수 테스트, 검증 결과는 [docs/design.md](docs/design.md)에 있습니다.
@@ -34,6 +35,7 @@
 | Claude Code 질문·권한에 폰으로 답하기 | `PermissionRequest` 훅이 결정 요청을 만들고 폰 답을 기다림 | 맥 화면의 창도 함께 떠 있고 **먼저 온 답이 쓰임**. 폰 화면에는 질문과 선택지, 실행 권한이면 명령·파일 경로가 보임(하루 뒤 우편함 삭제) |
 | Claude 사용량 | 서버가 5분마다 `claude -p /usage` 실행 | 모델 호출 없음. `--claude-usage <CLAUDE_CONFIG_DIR>`의 로그인 사용. 출력 문구가 바뀌면 갱신이 멈출 수 있음 |
 | Codex 세션·사용량 | 서버가 5초마다 `~/.codex/sessions/**/rollout-*.jsonl`의 새 줄을 읽음 | 최근 6시간 파일만. 시작 때 가장 최근 파일의 마지막 사용량을 '○시간 전' 값으로 표시 |
+| Gemini(Antigravity) 세션 | Antigravity 훅 → `notifier hook antigravity` → DB | 대화 시작·모델 호출·멈춤만. 제목은 작업 공간 폴더 이름, 프롬프트는 읽지 않음. 훅 출력은 항상 `{}`(실행을 막거나 바꾸지 않음). 사용량·폰으로 답하기는 없음 |
 
 Claude Code 전역 설정(`~/.claude/settings.json`)에 넣는 훅. 관측용(각 이벤트에 추가):
 
@@ -50,6 +52,16 @@ Claude Code 전역 설정(`~/.claude/settings.json`)에 넣는 훅. 관측용(�
 ```
 
 이 훅은 맥 화면의 창을 막지 않는다(창과 동시에 돌고 먼저 온 답이 쓰임). 그래서 요청을 하루까지 쌓아 두고 늦게라도 폰에서 답할 수 있게 길게 준다. timeout 3600초에서 22분 뒤 답이 반영되는 것을 실측했다(그보다 긴 상한이 있으면 훅이 끝나는 대로 서버가 15~60초 안에 폰 요청을 '입력 대기(맥에서 확인)'로 돌린다).
+
+Antigravity(Gemini) 전역 훅 `~/.gemini/config/hooks.json`(앱·CLI 공통). 예시: [docs/antigravity-hooks.example.json](docs/antigravity-hooks.example.json). 이미 파일이 있으면 최상위에 `"ai-task-notifier"` 항목만 더한다.
+
+| 이벤트 | 반영 |
+|---|---|
+| `SessionStart` | 대화 등록(유휴) |
+| `PreInvocation` | 진행 중(같은 턴에서 여러 번 와도 10분에 한 번만 기록) |
+| `Stop` | 지시 대기. `fullyIdle`이 false면 이미 진행 중일 때만 진행 중 유지 |
+
+Antigravity는 실행 권한 요청 전용 훅이 없어 '입력 대기'는 알 수 없고, 사용량을 읽는 공식 경로도 없어(앱 설정 > Models에서만 보임) 넣지 않았다. 폰에서 Gemini 작업을 이어 가는 것은 Antigravity 앱의 공식 원격 제어(설정 > Application > Enable Remote Control, antigravity.google.com)로 한다.
 
 서버 실행 예:
 
@@ -70,7 +82,7 @@ notifier serve --claude-usage ~/.config/<전용 폴더>/claude --claude-bin ~/.l
 |---|---|
 | `src/service/` | 상태 계산·전이: 제공자 이벤트(`events.rs`), 답 접수·전달·반영 확인(`answers.rs`), 기기·등록(`devices.rs`), 스냅샷·상세(`snapshot.rs`) |
 | `src/api.rs` | 폰 앱용 HTTP API(실시간 스트림 포함) |
-| `src/collect.rs` | 실제 데이터 수집: Claude Code 훅, Claude `/usage`, Codex 기록 파일 |
+| `src/collect.rs` | 실제 데이터 수집: Claude Code 훅, Claude `/usage`, Codex 기록 파일, Antigravity 훅 |
 | `src/claude_answer.rs` | 폰 답을 Claude Code 세션에 넣기: `PermissionRequest` 훅 우편함과 서버 어댑터 |
 | `src/provider.rs` | 제공자 연결 계약과 시험용 가짜 제공자 |
 | `android/` | Android 앱(Kotlin, 외부 라이브러리 없음): 상시 알림 서비스, 등록·대시보드·답변 화면 |
@@ -215,4 +227,4 @@ claude -p "반드시 AskUserQuestion 도구로 '중복 발견 시 어떻게 할�
 
 [MIT](LICENSE) © 2026 ghkdwjdrk123
 
-이 저장소의 코드는 Python 표준 라이브러리와 Node 내장 모듈만 사용하며, 외부 코드를 포함하지 않습니다. Claude Code, Codex, Chrome, Tailscale은 각 회사의 제품이며 이 프로젝트는 그 회사들과 관계가 없습니다.
+이 저장소의 코드는 Python 표준 라이브러리와 Node 내장 모듈만 사용하며, 외부 코드를 포함하지 않습니다. Claude Code, Codex, Gemini, Antigravity, Chrome, Tailscale은 각 회사의 제품이며 이 프로젝트는 그 회사들과 관계가 없습니다.

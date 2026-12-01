@@ -3,6 +3,7 @@
 //! - Claude Code 세션: Claude Code 훅 입력(JSON)을 이벤트로 바꾼다(`notifier hook claude`).
 //! - Claude 사용량: `claude -p /usage` 출력(모델 호출 없음)을 읽는다.
 //! - Codex 세션·사용량: `~/.codex/sessions/**/rollout-*.jsonl`에 새로 붙는 줄을 읽는다.
+//! - Antigravity(Gemini) 세션: Antigravity 훅 입력(JSON)을 이벤트로 바꾼다(`notifier hook antigravity`).
 //!
 //! 대화 내용(프롬프트·답변)은 읽거나 저장하지 않는다. 세션 제목은 작업 폴더 이름만 쓴다.
 
@@ -18,6 +19,8 @@ use std::time::{Duration, SystemTime};
 
 pub const CLAUDE: &str = "claude-code";
 pub const CODEX: &str = "codex";
+/// Google Antigravity(Gemini) 앱·CLI. 폰에는 "Gemini"로 보인다.
+pub const ANTIGRAVITY: &str = "antigravity";
 
 /// 작업 폴더 경로 → 세션 제목(마지막 폴더 이름).
 pub fn title_from_cwd(cwd: &str) -> String {
@@ -218,6 +221,97 @@ pub async fn run_claude_hook(svc: &Service, input: &str) -> Result<()> {
     // 앱에서 이름을 바꿨으면 따라간다
     if let Some(t) = &want_title {
         svc.set_session_title(CLAUDE, &sid, t).await?;
+    }
+    Ok(())
+}
+
+// ---------- Antigravity(Gemini) 훅 ----------
+
+/// Antigravity 훅 입력의 세션 제목: 작업 공간(첫 폴더) 이름, 없으면 cwd 폴더 이름.
+/// 프롬프트(`lastUserInput`)는 읽지 않는다.
+fn antigravity_title(input: &Value) -> Option<String> {
+    let path = input
+        .get("workspacePaths")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().find_map(Value::as_str))
+        .filter(|p| !p.is_empty())
+        .or_else(|| input.get("cwd").and_then(Value::as_str).filter(|p| !p.is_empty()))?;
+    Some(title_from_cwd(path))
+}
+
+/// Antigravity(앱·CLI 공통) 훅 입력 → 할 일. `conversationId`가 없으면 무시.
+///
+/// - SessionStart: 대화 등록(유휴)
+/// - PreInvocation: 모델 호출 직전 = 진행 중(대화 한 턴에 여러 번 온다)
+/// - Stop: 에이전트 반복이 끝남 = 지시 대기. 다만 `fullyIdle`이 false면 아직 남은 작업이 있어
+///   진행 중으로 둔다(이미 진행 중일 때만, [`run_antigravity_hook`]에서 확인).
+///
+/// 권한 요청 전용 이벤트는 없어 '입력 대기'는 알 수 없다(앱 자체 원격 제어 알림이 맡음).
+pub fn antigravity_hook_action(input: &Value) -> (Option<String>, HookAction) {
+    let sid = input
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let ev = input.get("hookEventName").and_then(Value::as_str).unwrap_or("");
+    let action = match ev {
+        "SessionStart" => HookAction::Ingest(vec![EventKind::SessionStarted {
+            title: antigravity_title(input).unwrap_or_default(),
+        }]),
+        "PreInvocation" => HookAction::Ingest(vec![EventKind::TurnStarted]),
+        "Stop" if input.get("fullyIdle").and_then(Value::as_bool) == Some(false) => {
+            HookAction::Ingest(vec![EventKind::TurnStarted])
+        }
+        "Stop" => HookAction::Ingest(vec![EventKind::TurnEnded]),
+        _ => HookAction::Ignore,
+    };
+    (sid, action)
+}
+
+/// `notifier hook antigravity`: 표준 입력의 Antigravity 훅 JSON 하나를 반영한다.
+/// 호출한 쪽에서 오류를 삼키고 표준 출력에 `{}`(아무 결정 없음)만 쓴다.
+pub async fn run_antigravity_hook(svc: &Service, input: &str) -> Result<()> {
+    let v: Value = serde_json::from_str(input).context("훅 입력이 JSON이 아닙니다")?;
+    let (Some(sid), HookAction::Ingest(mut kinds)) = antigravity_hook_action(&v) else {
+        return Ok(());
+    };
+    let brief = svc.session_brief(ANTIGRAVITY, &sid).await?;
+    let ev_name = v.get("hookEventName").and_then(Value::as_str).unwrap_or("");
+    // 남은 작업이 있는 Stop(fullyIdle=false)은 이미 진행 중일 때만 진행 중을 이어 간다
+    // (지시 대기로 내려간 대화를 이것만으로 되살리면 뒤따르는 Stop이 없을 때 진행 중에 묶인다)
+    if ev_name == "Stop"
+        && matches!(kinds.as_slice(), [EventKind::TurnStarted])
+        && brief.as_ref().is_none_or(|b| b.state != SessionState::Running)
+    {
+        return Ok(());
+    }
+    // PreInvocation은 턴 안에서 모델을 부를 때마다 온다: 이미 진행 중이면 쓰지 않고,
+    // 10분이 지났으면 관측 시각만 갱신한다(오래 도는 작업이 3시간 정리에 걸려 유휴로 내려가지 않게)
+    if matches!(kinds.as_slice(), [EventKind::TurnStarted])
+        && let Some(b) = &brief
+        && b.state == SessionState::Running
+    {
+        if svc.now() - b.updated_at <= 10 * 60_000 {
+            return Ok(());
+        }
+        kinds = vec![EventKind::SubagentActivity];
+    }
+    // 처음 보는 대화(훅을 켜기 전에 시작했거나 SessionStart를 놓침): 폴더 이름 제목으로 먼저 등록
+    let placeholder: String = sid.chars().take(12).collect();
+    if !matches!(kinds.first(), Some(EventKind::SessionStarted { .. }))
+        && brief.as_ref().is_none_or(|b| b.title == placeholder)
+        && let Some(title) = antigravity_title(&v)
+    {
+        kinds.insert(0, EventKind::SessionStarted { title });
+    }
+    for kind in kinds {
+        let ev = ProviderEvent {
+            provider: ANTIGRAVITY.into(),
+            session_id: sid.clone(),
+            event_id: format!("hook:{}", uuid::Uuid::new_v4().simple()),
+            kind,
+        };
+        svc.ingest(&ev).await.map_err(|e| anyhow::anyhow!("{e}"))?;
     }
     Ok(())
 }

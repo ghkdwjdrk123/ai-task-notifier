@@ -1,0 +1,13 @@
+{
+  "ai-task-notifier": {
+    "SessionStart": [
+      {"type": "command", "command": "/Users/<나>/.local/bin/notifier hook antigravity", "timeout": 10}
+    ],
+    "PreInvocation": [
+      {"type": "command", "command": "/Users/<나>/.local/bin/notifier hook antigravity", "timeout": 10}
+    ],
+    "Stop": [
+      {"type": "command", "command": "/Users/<나>/.local/bin/notifier hook antigravity", "timeout": 10}
+    ]
+  }
+}

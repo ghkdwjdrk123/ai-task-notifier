@@ -59,9 +59,11 @@ enum Cmd {
         #[arg(long, value_name = "CODEX_HOME")]
         codex: Option<PathBuf>,
     },
-    /// Claude Code 훅에서 부른다: 표준 입력의 훅 JSON을 반영한다. 항상 0으로 끝난다. 표준 출력에는 PermissionRequest에 폰 답이 왔을 때의 결정 JSON만 쓴다(`--wait-secs`초까지 기다림).
+    /// 제공자 훅에서 부른다: 표준 입력의 훅 JSON을 반영한다. 항상 0으로 끝난다.
+    /// claude: 표준 출력에는 PermissionRequest에 폰 답이 왔을 때의 결정 JSON만 쓴다(`--wait-secs`초까지 기다림).
+    /// antigravity: 관찰만 하고 표준 출력에 `{}`를 쓴다.
     Hook {
-        /// 지금은 "claude"만.
+        /// "claude" 또는 "antigravity".
         provider: String,
     },
     /// 표준 입력의 제공자 이벤트(JSON 한 줄에 하나)를 넣는다. 훅·시험용.
@@ -101,7 +103,26 @@ async fn main() -> Result<()> {
             .map(PathBuf::from)
             .or_else(|| default_db().ok());
         let mut input = String::new();
-        if std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut input).is_err() {
+        let read_ok = std::io::Read::read_to_string(&mut std::io::stdin().lock(), &mut input).is_ok();
+        if provider == "antigravity" {
+            // Antigravity: 관찰만 한다. 표준 출력은 항상 결정 없는 JSON `{}`(실행을 막거나 바꾸지 않음)
+            use std::io::Write;
+            if read_ok && let Some(db) = &db {
+                let err = match tokio::time::timeout(Duration::from_secs(4), run_hook(db, &input, HookKind::Antigravity)).await {
+                    Ok(Err(e)) => Some(format!("{e:#}")),
+                    Err(_) => Some("시간 초과(4초)".into()),
+                    Ok(Ok(())) => None,
+                };
+                // 표준 오류가 닫혀 있어도 패닉하지 않는다(eprintln!은 패닉할 수 있음)
+                if let Some(e) = err {
+                    let _ = writeln!(std::io::stderr(), "notifier hook: {e}");
+                }
+            }
+            let mut so = std::io::stdout().lock();
+            let _ = writeln!(so, "{{}}").and_then(|_| so.flush());
+            return Ok(());
+        }
+        if !read_ok {
             return Ok(());
         }
         let Some(db) = db else { return Ok(()) };
@@ -124,7 +145,7 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         }
-        match tokio::time::timeout(Duration::from_secs(4), run_hook(&db, &input)).await {
+        match tokio::time::timeout(Duration::from_secs(4), run_hook(&db, &input, HookKind::Claude)).await {
             Ok(Err(e)) => eprintln!("notifier hook: {e:#}"),
             Err(_) => eprintln!("notifier hook: 시간 초과(4초)"),
             Ok(Ok(())) => {}
@@ -291,12 +312,20 @@ struct Collectors {
     codex_home: Option<PathBuf>,
 }
 
-async fn run_hook(db_path: &std::path::Path, input: &str) -> Result<()> {
+enum HookKind {
+    Claude,
+    Antigravity,
+}
+
+async fn run_hook(db_path: &std::path::Path, input: &str, kind: HookKind) -> Result<()> {
     let Some(pool) = db::open_for_hook(db_path).await? else {
         return Ok(()); // DB가 아직 없음(서버를 한 번도 안 띄움): 아무것도 하지 않는다
     };
     let svc = Service::new(pool.clone(), Arc::new(SystemClock));
-    let r = collect::run_claude_hook(&svc, input).await;
+    let r = match kind {
+        HookKind::Claude => collect::run_claude_hook(&svc, input).await,
+        HookKind::Antigravity => collect::run_antigravity_hook(&svc, input).await,
+    };
     pool.close().await;
     r
 }
