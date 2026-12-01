@@ -395,3 +395,5 @@ MVP 완료 조건: T01~T32(위 변경 포함) 통과, T31 실환경 통과, 동�
 세션 이름: 프로젝트 밖 대화는 `workspacePaths`·`cwd`가 비어 ID 조각으로 보였다. 앱이 보여 주는 제목은 앱 데이터의 `conversation_summaries.db`(표 `conversation_summaries`, 칸 `title`)에 있어, `SessionStart`·`Stop`과 제목이 아직 없을 때 그 칸만 읽기 전용으로 읽는다(미리보기·본문 칸은 읽지 않음, 1초 제한). 경로는 `artifactDirectoryPath`(없으면 `transcriptPath`)에서 `<앱 데이터>/brain/<대화 ID>`를 확인한 뒤 두 단계 위. 앱이 첫 턴 뒤 제목을 붙이므로 멈춤 때 따라간다.
 
 남은 확인: 폰 원격 실행으로 시작한 대화에도 훅이 도는지, 질문(`ask_question`)·권한 대기 때 `Stop`이 오는지.
+
+**Gemini 사용량**(2026-12-01, 앱 0.3.3): 사용자 선택은 '새로고침 버튼 때만 공식 명령'. 맥 Gemini 앱의 `agy`는 앱 밖에서 실행하면 따로 로그인이 필요(사용자가 터미널에서 한 번 로그인, 토큰은 키체인). `agy -p /usage` 출력은 탭 구분 네 칸(`Gemini Models` / `Five Hour Limit Remaining`·`Weekly Limit Remaining` / `99%` / ISO 초기화 시각), 약 6초, 모델 호출·대화 기록·훅 없음을 확인. Gemini 모델 줄만 5시간·주간 창으로 넣고(남은 비율 → 사용 비율), Antigravity 안의 Claude·GPT 모델 줄과 1970년 초기화(안 쓴 창) 시각은 뺀다. 서버 `--gemini-usage <agy>`: 시작 때도 읽지 않고 `POST /v1/usage/refresh`(수집기마다 깨움) 때만, 직전 읽기에서 20초 뒤까지 미룸. 로그인이 풀리면 agy가 60초 기다린 뒤 끝나므로 75초 제한, 폰에 "맥에서 agy 로그인이 필요해요".

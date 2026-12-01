@@ -35,7 +35,8 @@
 | Claude Code 질문·권한에 폰으로 답하기 | `PermissionRequest` 훅이 결정 요청을 만들고 폰 답을 기다림 | 맥 화면의 창도 함께 떠 있고 **먼저 온 답이 쓰임**. 폰 화면에는 질문과 선택지, 실행 권한이면 명령·파일 경로가 보임(하루 뒤 우편함 삭제) |
 | Claude 사용량 | 서버가 5분마다 `claude -p /usage` 실행 | 모델 호출 없음. `--claude-usage <CLAUDE_CONFIG_DIR>`의 로그인 사용. 출력 문구가 바뀌면 갱신이 멈출 수 있음 |
 | Codex 세션·사용량 | 서버가 5초마다 `~/.codex/sessions/**/rollout-*.jsonl`의 새 줄을 읽음 | 최근 6시간 파일만. 시작 때 가장 최근 파일의 마지막 사용량을 '○시간 전' 값으로 표시 |
-| Gemini(Antigravity) 세션 | Antigravity 훅 → `notifier hook antigravity` → DB | 대화 시작·모델 호출·멈춤만. 제목은 앱에 보이는 대화 제목(앱 데이터의 `conversation_summaries.db`에서 제목 칸만 읽기), 없으면 작업 공간 폴더 이름. 프롬프트·대화 내용은 읽지 않음. 훅 출력은 항상 `{}`(실행을 막거나 바꾸지 않음). 사용량·폰으로 답하기는 없음 |
+| Gemini(Antigravity) 세션 | Antigravity 훅 → `notifier hook antigravity` → DB | 대화 시작·모델 호출·멈춤만. 제목은 앱에 보이는 대화 제목(앱 데이터의 `conversation_summaries.db`에서 제목 칸만 읽기), 없으면 작업 공간 폴더 이름. 프롬프트·대화 내용은 읽지 않음. 훅 출력은 항상 `{}`(실행을 막거나 바꾸지 않음). 폰으로 답하기는 없음 |
+| Gemini 사용량 | 폰의 '사용량 새로고침' 때만 서버가 `agy -p /usage` 실행(`--gemini-usage <agy 경로>`) | 모델 호출 없음. 자동으로 주기적으로 묻지 않음(개인 구독 계정 보호). Gemini 모델의 5시간·주간 남은 비율만. agy를 앱 밖에서 쓰려면 터미널에서 한 번 로그인 필요(맥 Gemini 앱의 agy: `/Applications/Gemini.app/Contents/Helpers/agy`) |
 
 Claude Code 전역 설정(`~/.claude/settings.json`)에 넣는 훅. 관측용(각 이벤트에 추가):
 
@@ -61,12 +62,13 @@ Antigravity(Gemini) 전역 훅 `~/.gemini/config/hooks.json`(앱·CLI 공통). �
 | `PreInvocation` | 진행 중(같은 턴에서 여러 번 와도 10분에 한 번만 기록) |
 | `Stop` | 지시 대기. `fullyIdle`이 false면 이미 진행 중일 때만 진행 중 유지 |
 
-Antigravity는 실행 권한 요청 전용 훅이 없어 '입력 대기'는 알 수 없고, 사용량을 읽는 공식 경로도 없어(앱 설정 > Models에서만 보임) 넣지 않았다. 폰에서 Gemini 작업을 이어 가는 것은 Antigravity 앱의 공식 원격 제어(설정 > Application > Enable Remote Control, antigravity.google.com)로 한다.
+Antigravity는 실행 권한 요청 전용 훅이 없어 '입력 대기'는 알 수 없다. 사용량은 공식 CLI 명령 `agy /usage`를 폰의 새로고침 때만 실행해 읽는다. 폰에서 Gemini 작업을 이어 가는 것은 Antigravity 앱의 공식 원격 제어(설정 > Application > Enable Remote Control, antigravity.google.com)로 한다.
 
 서버 실행 예:
 
 ```bash
-notifier serve --claude-usage ~/.config/<전용 폴더>/claude --claude-bin ~/.local/bin/claude --codex ~/.codex
+notifier serve --claude-usage ~/.config/<전용 폴더>/claude --claude-bin ~/.local/bin/claude --codex ~/.codex \
+  --gemini-usage /Applications/Gemini.app/Contents/Helpers/agy
 ```
 
 ## 설계 요점

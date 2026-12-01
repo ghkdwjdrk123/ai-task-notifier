@@ -26,6 +26,8 @@ struct Cli {
     cmd: Cmd,
 }
 
+// 명령줄 인자 구조라 크기 차이는 문제 되지 않는다
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
     /// API 서버와 작업자(마감·답 전달·반영 확인)를 실행한다.
@@ -58,6 +60,10 @@ enum Cmd {
         /// Codex 기록 폴더를 지켜본다(보통 ~/.codex).
         #[arg(long, value_name = "CODEX_HOME")]
         codex: Option<PathBuf>,
+        /// Gemini 사용량을 이 agy 실행 파일의 `agy -p /usage`로 읽는다(모델 호출 없음, agy 로그인 필요).
+        /// 자동으로 주기적으로 묻지 않고 폰의 '사용량 새로고침' 때만 읽는다.
+        #[arg(long, value_name = "AGY")]
+        gemini_usage: Option<PathBuf>,
     },
     /// 제공자 훅에서 부른다: 표준 입력의 훅 JSON을 반영한다. 항상 0으로 끝난다.
     /// claude: 표준 출력에는 PermissionRequest에 폰 답이 왔을 때의 결정 JSON만 쓴다(`--wait-secs`초까지 기다림).
@@ -259,6 +265,7 @@ async fn main() -> Result<()> {
             app_dir,
             allowed_hosts,
             codex,
+            gemini_usage,
         } => {
             if !listen.ip().is_loopback() {
                 bail!("루프백 주소에서만 실행합니다(폰 접속은 Tailscale Serve 등 사설망 HTTPS로)");
@@ -291,6 +298,10 @@ async fn main() -> Result<()> {
                         work_dir: db_path.with_file_name("claude-usage-cwd"),
                     }),
                     codex_home: codex,
+                    gemini_usage: gemini_usage.map(|bin| GeminiUsage {
+                        bin,
+                        work_dir: db_path.with_file_name("gemini-usage-cwd"),
+                    }),
                 },
             )
             .await?;
@@ -307,9 +318,15 @@ struct ClaudeUsage {
     work_dir: PathBuf,
 }
 
+struct GeminiUsage {
+    bin: PathBuf,
+    work_dir: PathBuf,
+}
+
 struct Collectors {
     claude_usage: Option<ClaudeUsage>,
     codex_home: Option<PathBuf>,
+    gemini_usage: Option<GeminiUsage>,
 }
 
 enum HookKind {
@@ -356,17 +373,21 @@ async fn serve(
     }
     let wake = Arc::new(Notify::new());
     let mut tasks = vec![tokio::spawn(run_worker(svc.clone(), wake.clone()))];
-    let usage_refresh = collectors.claude_usage.as_ref().map(|_| Arc::new(Notify::new()));
+    let mut usage_refresh = Vec::new();
     if let Some(cu) = collectors.claude_usage {
         tracing::info!(
             "Claude 사용량 수집: 5분마다 /usage(설정 폴더 {})",
             cu.config_dir.display()
         );
-        tasks.push(tokio::spawn(run_claude_usage(
-            svc.clone(),
-            cu,
-            usage_refresh.clone().expect("수집기와 함께 만듦"),
-        )));
+        let n = Arc::new(Notify::new());
+        usage_refresh.push(n.clone());
+        tasks.push(tokio::spawn(run_claude_usage(svc.clone(), cu, n)));
+    }
+    if let Some(gu) = collectors.gemini_usage {
+        tracing::info!("Gemini 사용량 수집: 폰의 새로고침 때만 {} -p /usage", gu.bin.display());
+        let n = Arc::new(Notify::new());
+        usage_refresh.push(n.clone());
+        tasks.push(tokio::spawn(run_gemini_usage(svc.clone(), gu, n)));
     }
     if let Some(home) = collectors.codex_home {
         tracing::info!("Codex 기록 감시: {}", home.join("sessions").display());
@@ -440,6 +461,41 @@ async fn run_claude_usage(svc: Arc<Service>, cu: ClaudeUsage, refresh: Arc<Notif
             _ = tokio::time::sleep(Duration::from_secs(300)) => {}
             _ = refresh.notified() => {
                 tokio::time::sleep_until(started + Duration::from_secs(20)).await;
+            }
+        }
+    }
+}
+
+/// Gemini 사용량: 폰의 '사용량 새로고침' 때만 읽는다(직전 읽기에서 20초는 지난 뒤).
+/// 개인 구독 계정이라 자동으로 주기적으로 묻지 않는다.
+async fn run_gemini_usage(svc: Arc<Service>, gu: GeminiUsage, refresh: Arc<Notify>) {
+    let mut last: Option<tokio::time::Instant> = None;
+    loop {
+        refresh.notified().await;
+        if let Some(t) = last {
+            tokio::time::sleep_until(t + Duration::from_secs(20)).await;
+        }
+        last = Some(tokio::time::Instant::now());
+        match collect::read_gemini_usage(&gu.bin, &gu.work_dir).await {
+            Ok(windows) => {
+                let ev = ProviderEvent {
+                    provider: collect::ANTIGRAVITY.into(),
+                    session_id: "-".into(),
+                    event_id: format!("gemini-usage:{}", uuid::Uuid::new_v4().simple()),
+                    kind: ai_task_notifier::model::EventKind::UsageReported { windows },
+                };
+                if let Err(e) = svc.ingest(&ev).await {
+                    tracing::warn!("Gemini 사용량 반영 실패: {e}");
+                }
+                if let Err(e) = svc.set_usage_error(collect::ANTIGRAVITY, None).await {
+                    tracing::warn!("사용량 상태 기록 실패: {e:#}");
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Gemini 사용량 읽기 실패: {e:#}");
+                if let Err(e2) = svc.set_usage_error(collect::ANTIGRAVITY, Some(&e.to_string())).await {
+                    tracing::warn!("사용량 상태 기록 실패: {e2:#}");
+                }
             }
         }
     }

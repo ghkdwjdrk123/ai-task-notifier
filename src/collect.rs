@@ -4,6 +4,7 @@
 //! - Claude 사용량: `claude -p /usage` 출력(모델 호출 없음)을 읽는다.
 //! - Codex 세션·사용량: `~/.codex/sessions/**/rollout-*.jsonl`에 새로 붙는 줄을 읽는다.
 //! - Antigravity(Gemini) 세션: Antigravity 훅 입력(JSON)을 이벤트로 바꾼다(`notifier hook antigravity`).
+//! - Gemini 사용량: 폰의 새로고침 때만 `agy -p /usage` 출력(모델 호출 없음)을 읽는다.
 //!
 //! 대화 내용(프롬프트·답변)은 읽거나 저장하지 않는다. 세션 제목은 작업 폴더 이름만 쓴다.
 
@@ -592,6 +593,80 @@ pub async fn read_claude_usage(
     Ok(windows)
 }
 
+// ---------- Gemini 사용량(agy /usage 출력) ----------
+
+/// `agy -p /usage` 출력(탭 구분)에서 Gemini 모델의 사용량 창을 뽑는다.
+/// 예: "Gemini Models\tFive Hour Limit Remaining\t99%\t2026-12-01T18:05:23Z"
+/// 남은 비율을 사용 비율로 바꾼다. 초기화 시각이 1970년(쓰지 않은 창)이면 없음으로 둔다.
+/// Antigravity 안의 다른 회사 모델("Claude and GPT models")은 각 구독과 무관해 넣지 않는다.
+pub fn parse_gemini_usage(text: &str) -> Vec<UsageWindow> {
+    let mut out: Vec<UsageWindow> = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').map(str::trim).collect();
+        let [group, label, pct, reset] = f.as_slice() else {
+            continue;
+        };
+        if !group.to_ascii_lowercase().starts_with("gemini") {
+            continue;
+        }
+        let l = label.to_ascii_lowercase();
+        let name = if l.contains("five hour") || l.contains("5 hour") {
+            "five_hour"
+        } else if l.contains("weekly") {
+            "seven_day"
+        } else {
+            continue;
+        };
+        let Some(remaining) = pct.strip_suffix('%').and_then(|p| p.trim().parse::<f64>().ok()) else {
+            continue;
+        };
+        let resets_at = DateTime::parse_from_rfc3339(reset)
+            .ok()
+            .map(|t| t.timestamp_millis())
+            .filter(|ms| *ms > 0);
+        if out.iter().any(|w| w.name == name) {
+            continue;
+        }
+        out.push(UsageWindow {
+            name: name.into(),
+            used_percent: (100.0 - remaining).clamp(0.0, 100.0),
+            resets_at,
+            status: None,
+            observed_at: None,
+        });
+    }
+    out
+}
+
+/// agy로 /usage를 한 번 읽는다(모델 호출 없음). agy의 로그인(맥 키체인)이 필요하다.
+/// 폰의 '사용량 새로고침'을 누를 때만 부른다(자동으로 주기적으로 묻지 않음).
+pub async fn read_gemini_usage(agy_bin: &Path, work_dir: &Path) -> Result<Vec<UsageWindow>> {
+    std::fs::create_dir_all(work_dir).ok();
+    // 로그인이 풀렸으면 agy가 60초 동안 로그인을 기다린 뒤 끝나므로 그보다 길게 기다려 이유를 받는다
+    let out = tokio::time::timeout(
+        Duration::from_secs(75),
+        tokio::process::Command::new(agy_bin)
+            .args(["-p", "/usage"])
+            .current_dir(work_dir)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("맥에서 Gemini 사용량 조회가 75초 안에 끝나지 않았어요"))?
+    .map_err(|e| anyhow::anyhow!("agy 실행 파일을 실행하지 못했어요({e})"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let windows = parse_gemini_usage(&text);
+    if windows.is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+        if err.contains("authentication") || err.contains("log in") {
+            anyhow::bail!("맥에서 agy 로그인이 필요해요(터미널에서 agy 실행)");
+        }
+        anyhow::bail!("agy /usage 출력에서 사용량을 찾지 못했어요(형식이 바뀌었을 수 있음)");
+    }
+    Ok(windows)
+}
+
 // ---------- Codex 기록 ----------
 
 /// Codex 기록 파일 하나의 읽기 상태.
@@ -965,6 +1040,26 @@ mod tests {
                 &chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap(),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn parses_gemini_usage_text() {
+        let text = "Gemini Models\tWeekly Limit Remaining\t100%\t2026-12-08T13:05:23Z\n\
+                    Gemini Models\tFive Hour Limit Remaining\t73%\t2026-12-01T18:05:23Z\n\
+                    Claude and GPT models\tWeekly Limit Remaining\t40%\t1970-01-01T00:00:00Z\n\
+                    엉뚱한 줄\n";
+        let w = parse_gemini_usage(text);
+        assert_eq!(w.len(), 2);
+        assert_eq!((w[0].name.as_str(), w[0].used_percent), ("seven_day", 0.0));
+        assert_eq!((w[1].name.as_str(), w[1].used_percent), ("five_hour", 27.0));
+        assert_eq!(
+            w[1].resets_at,
+            Some(DateTime::parse_from_rfc3339("2026-12-01T18:05:23Z").unwrap().timestamp_millis())
+        );
+        // 쓰지 않은 창(1970년 초기화)은 시각 없음
+        let unused = parse_gemini_usage("Gemini Models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z");
+        assert_eq!(unused[0].resets_at, None);
+        assert!(parse_gemini_usage("").is_empty());
     }
 
     #[test]

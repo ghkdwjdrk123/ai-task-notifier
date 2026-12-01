@@ -337,7 +337,7 @@ class MainActivity : Activity() {
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 val msg = r.fold(
-                    { "맥에서 Claude 사용량을 다시 읽고 있어요(10~30초). ChatGPT는 Codex를 쓸 때 갱신돼요" },
+                    { "맥에서 Claude·Gemini 사용량을 다시 읽고 있어요(10~30초). ChatGPT는 Codex를 쓸 때 갱신돼요" },
                     { "새로고침 요청 실패: ${it.message}" },
                 )
                 android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show()

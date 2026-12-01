@@ -26,7 +26,7 @@ fn app(h: &H) -> Router {
         }),
         wake: Arc::new(Notify::new()),
         streams: Default::default(),
-        usage_refresh: None,
+        usage_refresh: vec![],
     })
 }
 
@@ -615,7 +615,7 @@ async fn app_update_is_served_to_paired_devices_only() {
             }),
             wake: Arc::new(Notify::new()),
             streams: Default::default(),
-            usage_refresh: None,
+            usage_refresh: vec![],
         })
     };
     let app = with_dir(Some(dir.path().to_path_buf()));
@@ -716,7 +716,7 @@ async fn usage_refresh_wakes_the_collector() {
         }),
         wake: Arc::new(Notify::new()),
         streams: Default::default(),
-        usage_refresh: Some(n.clone()),
+        usage_refresh: vec![n.clone()],
     });
     let token = paired(&h, &app).await;
     let (st, _, _) = call(&app, "POST", "/v1/usage/refresh", None, None, None).await;

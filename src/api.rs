@@ -104,8 +104,8 @@ pub struct AppState {
     pub wake: Arc<Notify>,
     /// 기기별 열린 실시간 스트림 수.
     pub streams: StreamCounts,
-    /// Claude 사용량 즉시 다시 읽기(수집기가 없으면 None).
-    pub usage_refresh: Option<Arc<Notify>>,
+    /// 사용량 즉시 다시 읽기: 수집기(Claude, Gemini)마다 하나. 없으면 비어 있다.
+    pub usage_refresh: Vec<Arc<Notify>>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -436,17 +436,19 @@ async fn get_submission(
     Ok(Json(st.svc.get_submission(&id, &sid).await?).into_response())
 }
 
-/// 폰의 '사용량 새로고침': Claude 사용량을 바로 다시 읽게 한다(결과는 실시간 스트림으로).
+/// 폰의 '사용량 새로고침': Claude·Gemini 사용량을 바로 다시 읽게 한다(결과는 실시간 스트림으로).
 /// 수집기는 직전 읽기에서 20초가 지나지 않았으면 그때까지 미룬다.
 async fn refresh_usage(State(st): State<AppState>, _d: AuthDevice) -> Result<StatusCode, ApiError> {
-    let Some(n) = &st.usage_refresh else {
+    if st.usage_refresh.is_empty() {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "no_usage_collector",
-            "맥에서 Claude 사용량 수집이 꺼져 있습니다",
+            "맥에서 사용량 수집이 꺼져 있습니다",
         ));
-    };
-    n.notify_one();
+    }
+    for n in &st.usage_refresh {
+        n.notify_one();
+    }
     Ok(StatusCode::ACCEPTED)
 }
 
