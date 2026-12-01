@@ -11,7 +11,7 @@
 
 ## 상태
 
-**실제 Claude Code·Codex의 세션 상태(진행·결정 대기·지시 대기)와 구독 사용량을 폰 상시 알림에 보여 주고, Claude Code의 질문·실행 권한에는 폰에서 답할 수 있습니다**(맥 화면과 먼저 답한 쪽이 쓰임). Codex는 관측만 합니다. Gemini(Google Antigravity 앱·CLI)는 세션 상태 관측을 준비해 두었습니다(실기 확인 전).
+**실제 Claude Code·Codex의 세션 상태(진행·결정 대기·지시 대기)와 구독 사용량을 폰 상시 알림에 보여 주고, Claude Code의 질문·실행 권한에는 폰에서 답할 수 있습니다**(맥 화면과 먼저 답한 쪽이 쓰임). Codex는 관측만 합니다. Gemini(맥 Gemini 앱 안의 Antigravity·CLI)는 세션 상태를 관측합니다.
 
 | 단계 | 내용 | 상태 |
 |---|---|---|
@@ -22,7 +22,7 @@
 | 2c | 폰에서 보낸 답을 실제 Claude Code 세션에 넣기(질문·실행 권한) | 완료(Codex는 관측만) |
 | 2d | '지시 대기' 상태(턴을 마치고 다음 지시를 기다리는 세션) | 완료 |
 | 3 | Codex 연동, 동시 작업 | 관측만 완료(Codex에 폰으로 답하는 공식 경로 없음) |
-| 3b | Gemini(Antigravity) 세션 관측 | 구현 완료, 앱 설치 뒤 실기 확인 예정 |
+| 3b | Gemini(Antigravity) 세션 관측 | 완료(관측만, 2026-12-01 실기 확인) |
 | 4 | 외부 접속·알림 안정성 측정, 기록 정리 | 기록 정리·등록 시도 제한 완료, 실기 측정 예정 |
 
 자세한 요구사항, 상태 모델, 인수 테스트, 검증 결과는 [docs/design.md](docs/design.md)에 있습니다.
@@ -35,7 +35,7 @@
 | Claude Code 질문·권한에 폰으로 답하기 | `PermissionRequest` 훅이 결정 요청을 만들고 폰 답을 기다림 | 맥 화면의 창도 함께 떠 있고 **먼저 온 답이 쓰임**. 폰 화면에는 질문과 선택지, 실행 권한이면 명령·파일 경로가 보임(하루 뒤 우편함 삭제) |
 | Claude 사용량 | 서버가 5분마다 `claude -p /usage` 실행 | 모델 호출 없음. `--claude-usage <CLAUDE_CONFIG_DIR>`의 로그인 사용. 출력 문구가 바뀌면 갱신이 멈출 수 있음 |
 | Codex 세션·사용량 | 서버가 5초마다 `~/.codex/sessions/**/rollout-*.jsonl`의 새 줄을 읽음 | 최근 6시간 파일만. 시작 때 가장 최근 파일의 마지막 사용량을 '○시간 전' 값으로 표시 |
-| Gemini(Antigravity) 세션 | Antigravity 훅 → `notifier hook antigravity` → DB | 대화 시작·모델 호출·멈춤만. 제목은 작업 공간 폴더 이름, 프롬프트는 읽지 않음. 훅 출력은 항상 `{}`(실행을 막거나 바꾸지 않음). 사용량·폰으로 답하기는 없음 |
+| Gemini(Antigravity) 세션 | Antigravity 훅 → `notifier hook antigravity` → DB | 대화 시작·모델 호출·멈춤만. 제목은 앱에 보이는 대화 제목(앱 데이터의 `conversation_summaries.db`에서 제목 칸만 읽기), 없으면 작업 공간 폴더 이름. 프롬프트·대화 내용은 읽지 않음. 훅 출력은 항상 `{}`(실행을 막거나 바꾸지 않음). 사용량·폰으로 답하기는 없음 |
 
 Claude Code 전역 설정(`~/.claude/settings.json`)에 넣는 훅. 관측용(각 이벤트에 추가):
 

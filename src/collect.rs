@@ -227,7 +227,7 @@ pub async fn run_claude_hook(svc: &Service, input: &str) -> Result<()> {
 
 // ---------- Antigravity(Gemini) 훅 ----------
 
-/// Antigravity 훅 입력의 세션 제목: 작업 공간(첫 폴더) 이름, 없으면 cwd 폴더 이름.
+/// Antigravity 훅 입력의 세션 제목(앱 제목이 없을 때): 작업 공간(첫 폴더) 이름, 없으면 cwd 폴더 이름.
 /// 프롬프트(`lastUserInput`)는 읽지 않는다.
 fn antigravity_title(input: &Value) -> Option<String> {
     let path = input
@@ -268,6 +268,59 @@ pub fn antigravity_hook_action(input: &Value) -> (Option<String>, HookAction) {
     (sid, action)
 }
 
+/// 훅 입력의 대화 폴더(`<앱 데이터>/brain/<대화 ID>`). `artifactDirectoryPath`, 없으면 `transcriptPath`에서.
+/// 대화 ID와 `brain` 폴더 이름이 맞을 때만 돌려준다(엉뚱한 경로를 읽지 않게).
+fn antigravity_conversation_dir(input: &Value, sid: &str) -> Option<PathBuf> {
+    let expand = |p: &str| -> PathBuf {
+        match (p.strip_prefix("~/"), std::env::var_os("HOME")) {
+            (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+            _ => PathBuf::from(p),
+        }
+    };
+    let dir = input
+        .get("artifactDirectoryPath")
+        .and_then(Value::as_str)
+        .map(expand)
+        .or_else(|| {
+            let t = expand(input.get("transcriptPath").and_then(Value::as_str)?);
+            // …/brain/<ID>/.system_generated/logs/transcript.jsonl
+            t.ancestors().nth(3).map(Path::to_path_buf)
+        })?;
+    let ok = dir.file_name()? == sid
+        && dir.parent()?.file_name()? == "brain";
+    ok.then_some(dir)
+}
+
+/// Antigravity 앱에 보이는 대화 제목. 앱 데이터 폴더의 `conversation_summaries.db`에서 제목 칸만 읽는다
+/// (대화 내용·미리보기는 읽지 않음). 없거나 못 읽으면 None.
+pub async fn antigravity_app_title(input: &Value, sid: &str) -> Option<String> {
+    use sqlx::{ConnectOptions, Connection};
+    let dir = antigravity_conversation_dir(input, sid)?;
+    let db = dir.parent()?.parent()?.join("conversation_summaries.db");
+    if !db.is_file() {
+        return None;
+    }
+    let opts = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&db)
+        .read_only(true)
+        .busy_timeout(Duration::from_millis(500));
+    let read = async {
+        let mut conn = opts.connect().await.ok()?;
+        let t: Option<String> = sqlx::query_scalar(
+            "SELECT title FROM conversation_summaries WHERE conversation_id = ?",
+        )
+        .bind(sid)
+        .fetch_optional(&mut conn)
+        .await
+        .ok()?;
+        let _ = conn.close().await;
+        t
+    };
+    let t = tokio::time::timeout(Duration::from_secs(1), read).await.ok()??;
+    let t = t.trim();
+    (!t.is_empty()).then(|| t.chars().take(200).collect())
+}
+
 /// `notifier hook antigravity`: 표준 입력의 Antigravity 훅 JSON 하나를 반영한다.
 /// 호출한 쪽에서 오류를 삼키고 표준 출력에 `{}`(아무 결정 없음)만 쓴다.
 pub async fn run_antigravity_hook(svc: &Service, input: &str) -> Result<()> {
@@ -277,13 +330,21 @@ pub async fn run_antigravity_hook(svc: &Service, input: &str) -> Result<()> {
     };
     let brief = svc.session_brief(ANTIGRAVITY, &sid).await?;
     let ev_name = v.get("hookEventName").and_then(Value::as_str).unwrap_or("");
+    let placeholder: String = sid.chars().take(12).collect();
+    let no_title = brief.as_ref().is_none_or(|b| b.title == placeholder);
+    // 앱에 보이는 제목: 대화 시작·멈춤 때(앱이 첫 턴 뒤 제목을 붙임), 또는 아직 제목이 없을 때 읽는다
+    let want_title = if matches!(ev_name, "SessionStart" | "Stop") || no_title {
+        antigravity_app_title(&v, &sid).await
+    } else {
+        None
+    };
     // 남은 작업이 있는 Stop(fullyIdle=false)은 이미 진행 중일 때만 진행 중을 이어 간다
     // (지시 대기로 내려간 대화를 이것만으로 되살리면 뒤따르는 Stop이 없을 때 진행 중에 묶인다)
     if ev_name == "Stop"
         && matches!(kinds.as_slice(), [EventKind::TurnStarted])
         && brief.as_ref().is_none_or(|b| b.state != SessionState::Running)
     {
-        return Ok(());
+        kinds.clear();
     }
     // PreInvocation은 턴 안에서 모델을 부를 때마다 온다: 이미 진행 중이면 쓰지 않고,
     // 10분이 지났으면 관측 시각만 갱신한다(오래 도는 작업이 3시간 정리에 걸려 유휴로 내려가지 않게)
@@ -292,15 +353,24 @@ pub async fn run_antigravity_hook(svc: &Service, input: &str) -> Result<()> {
         && b.state == SessionState::Running
     {
         if svc.now() - b.updated_at <= 10 * 60_000 {
-            return Ok(());
+            kinds.clear();
+        } else {
+            kinds = vec![EventKind::SubagentActivity];
         }
-        kinds = vec![EventKind::SubagentActivity];
     }
-    // 처음 보는 대화(훅을 켜기 전에 시작했거나 SessionStart를 놓침): 폴더 이름 제목으로 먼저 등록
-    let placeholder: String = sid.chars().take(12).collect();
-    if !matches!(kinds.first(), Some(EventKind::SessionStarted { .. }))
-        && brief.as_ref().is_none_or(|b| b.title == placeholder)
-        && let Some(title) = antigravity_title(&v)
+    // 대화 시작의 폴더 이름 대신 앱의 제목
+    if let Some(t) = &want_title {
+        for k in kinds.iter_mut() {
+            if let EventKind::SessionStarted { title } = k {
+                *title = t.clone();
+            }
+        }
+    }
+    // 처음 보는 대화(훅을 켜기 전에 시작했거나 SessionStart를 놓침): 앱 제목(없으면 폴더 이름)으로 먼저 등록
+    if !kinds.is_empty()
+        && !matches!(kinds.first(), Some(EventKind::SessionStarted { .. }))
+        && no_title
+        && let Some(title) = want_title.clone().or_else(|| antigravity_title(&v))
     {
         kinds.insert(0, EventKind::SessionStarted { title });
     }
@@ -312,6 +382,10 @@ pub async fn run_antigravity_hook(svc: &Service, input: &str) -> Result<()> {
             kind,
         };
         svc.ingest(&ev).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    // 앱에서 제목이 생기거나 바뀌면 따라간다(관측 시각은 그대로)
+    if let Some(t) = &want_title {
+        svc.set_session_title(ANTIGRAVITY, &sid, t).await?;
     }
     Ok(())
 }

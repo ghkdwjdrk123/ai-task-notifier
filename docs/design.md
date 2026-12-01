@@ -390,4 +390,8 @@ MVP 완료 조건: T01~T32(위 변경 포함) 통과, T31 실환경 통과, 동�
 
 구현(앱 0.3.2): 제공자 이름 `antigravity`(폰 표시 "Gemini"). `notifier hook antigravity`가 `SessionStart`(유휴 등록)·`PreInvocation`(진행 중)·`Stop`(지시 대기. `fullyIdle` false면 이미 진행 중일 때만 진행 중 유지)만 반영하고 표준 출력에 늘 `{}`를 쓴다(결정 필드 없음 = 실행에 관여하지 않음). 진행 중 대화의 `PreInvocation`은 쓰지 않다가 10분이 지나면 관측 시각만 갱신해, 3시간 넘게 도는 작업이 유휴로 정리되지 않게 한다. `PreToolUse`는 `decision`이 필수라 쓰지 않는다. 제목은 작업 공간 폴더 이름, `lastUserInput`(프롬프트)은 읽지 않는다. 끝 이벤트가 없어 지시 대기·유휴 대화는 기존 규칙대로 하루 뒤 목록에서 빠진다.
 
-실기 확인할 것: 앱에서 훅이 실제로 불리는지와 입력 모양, 폰 원격 제어로 시작한 대화에도 훅이 도는지, 질문(`ask_question`)이나 권한 대기 때 `Stop`이 오는지, 빈 결정 `{}`가 아무 영향이 없는지.
+실기(2026-12-01): 맥 **Gemini 앱**(`com.google.GeminiMacOS` 1.150, 안에 Antigravity 에이전트 `agy` 1.5.5, 앱 데이터 `~/.gemini/antigravity`)에서 전역 `~/.gemini/config/hooks.json`이 쓰임을 확인했다(앱을 다시 켠 뒤 대화 하나 → 진행 중 → 지시 대기, 앱 응답 정상). 원격 실행은 Antigravity 설정이 아니라 Gemini 앱 설정의 "Run tasks remotely from other devices".
+
+세션 이름: 프로젝트 밖 대화는 `workspacePaths`·`cwd`가 비어 ID 조각으로 보였다. 앱이 보여 주는 제목은 앱 데이터의 `conversation_summaries.db`(표 `conversation_summaries`, 칸 `title`)에 있어, `SessionStart`·`Stop`과 제목이 아직 없을 때 그 칸만 읽기 전용으로 읽는다(미리보기·본문 칸은 읽지 않음, 1초 제한). 경로는 `artifactDirectoryPath`(없으면 `transcriptPath`)에서 `<앱 데이터>/brain/<대화 ID>`를 확인한 뒤 두 단계 위. 앱이 첫 턴 뒤 제목을 붙이므로 멈춤 때 따라간다.
+
+남은 확인: 폰 원격 실행으로 시작한 대화에도 훅이 도는지, 질문(`ask_question`)·권한 대기 때 `Stop`이 오는지.

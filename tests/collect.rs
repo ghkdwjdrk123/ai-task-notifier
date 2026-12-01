@@ -365,3 +365,74 @@ async fn antigravity_hook_registers_unseen_conversation_running() {
         .unwrap();
     assert_eq!((b.state, b.title.as_str()), (SessionState::Running, "from-cwd"));
 }
+
+/// Antigravity 앱 데이터 폴더 모양을 흉내 낸다: <app>/brain/<id>, <app>/conversation_summaries.db
+async fn fake_app_dir(sid: &str, title: Option<&str>) -> tempfile::TempDir {
+    use sqlx::{ConnectOptions, Connection};
+    let app = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(app.path().join("brain").join(sid)).unwrap();
+    let mut c = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(app.path().join("conversation_summaries.db"))
+        .create_if_missing(true)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '')")
+        .execute(&mut c)
+        .await
+        .unwrap();
+    if let Some(t) = title {
+        sqlx::query("INSERT INTO conversation_summaries VALUES (?, ?, '대화 미리보기')")
+            .bind(sid)
+            .bind(t)
+            .execute(&mut c)
+            .await
+            .unwrap();
+    }
+    c.close().await.unwrap();
+    app
+}
+
+#[tokio::test]
+async fn antigravity_uses_app_conversation_title() {
+    let h = harness().await;
+    let svc = &h.svc;
+    let sid = "ec33ebf9-0cba-4100-8142-c61503f6c587";
+    let app = fake_app_dir(sid, None).await;
+    let dir = app.path().join("brain").join(sid);
+    // 프로젝트 밖 대화: 폴더도 앱 제목도 없으면 ID 조각
+    let no_ws = serde_json::json!({"workspacePaths": [], "cwd": "", "artifactDirectoryPath": dir});
+    collect::run_antigravity_hook(svc, &ag_hook("SessionStart", no_ws.clone()))
+        .await
+        .unwrap();
+    let title = || async {
+        svc.session_brief(collect::ANTIGRAVITY, sid).await.unwrap().unwrap().title
+    };
+    assert_eq!(title().await, "ec33ebf9-0cb");
+    // 첫 턴 뒤 앱이 제목을 붙이면 멈춤 때 따라간다(미리보기는 읽지 않음)
+    drop(app);
+    let app = fake_app_dir(sid, Some("Korean Greeting")).await;
+    let dir = app.path().join("brain").join(sid);
+    collect::run_antigravity_hook(svc, &ag_hook("PreInvocation", no_ws.clone()))
+        .await
+        .unwrap();
+    let with_dir = serde_json::json!({"workspacePaths": [], "cwd": "", "artifactDirectoryPath": dir, "fullyIdle": true});
+    collect::run_antigravity_hook(svc, &ag_hook("Stop", with_dir))
+        .await
+        .unwrap();
+    assert_eq!(title().await, "Korean Greeting");
+    let b = svc.session_brief(collect::ANTIGRAVITY, sid).await.unwrap().unwrap();
+    assert_eq!(b.state, SessionState::AwaitingInput);
+    // 대화 ID와 폴더가 맞지 않으면 읽지 않는다
+    let other = serde_json::json!({"artifactDirectoryPath": app.path().join("brain").join("other")});
+    assert_eq!(
+        collect::antigravity_app_title(&serde_json::from_str(&ag_hook("Stop", other)).unwrap(), sid).await,
+        None
+    );
+    // transcriptPath로도 찾는다
+    let tp = serde_json::json!({"transcriptPath": dir.join(".system_generated/logs/transcript.jsonl")});
+    assert_eq!(
+        collect::antigravity_app_title(&serde_json::from_str(&ag_hook("Stop", tp)).unwrap(), sid).await.as_deref(),
+        Some("Korean Greeting")
+    );
+}
