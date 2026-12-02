@@ -243,7 +243,7 @@ MVP 완료 조건: T01~T32(위 변경 포함) 통과, T31 실환경 통과, 동�
 | Claude 사용량 | `claude -p /usage --output-format json`(턴 0·비용 0, 모델 호출 없음)의 텍스트 `Current session: N% used · resets …`, `Current week (all models): …` 파싱 | 초기화 시각은 맥 현지 시간대로 해석. 문구가 바뀌면 파싱 실패 → 갱신 지연으로 드러남 |
 | Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`: `session_meta`(id·cwd), `event_msg/task_started`·`task_complete`, `event_msg/token_count.rate_limits`(primary 300분·secondary 10080분, `used_percent`, `resets_at` 초) | 대화 내용 줄은 읽지 않음(type만 보고 건너뜀). 관측 시각은 줄의 `timestamp` |
 
-규칙: 질문(AskUserQuestion)·권한 요청은 2b에서는 '입력 대기'로만 표시했다(2c에서 폰 답변 추가). 진행·대기 상태로 3시간 소식이 없으면 유휴, 유휴로 24시간이면 목록에서 뺀다. 갱신 지연 기준은 15분(사용량 수집 5분·Codex 감시 신호 1분).
+규칙: 질문(AskUserQuestion)·권한 요청은 2b에서는 '입력 대기'로만 표시했다(2c에서 폰 답변 추가). 진행·대기 상태로 3시간 소식이 없으면 유휴, 유휴로 24시간이면 목록에서 뺀다(2026-12-02부터 유휴는 1시간, 아래 '확인한 세션 정리' 참고). 갱신 지연 기준은 15분(사용량 수집 5분·Codex 감시 신호 1분).
 
 ### 2c단계: 실제 세션에 폰 답 넣기(2026-11-26, Claude Code 2.1.331)
 
@@ -289,11 +289,11 @@ MVP 완료 조건: T01~T32(위 변경 포함) 통과, T31 실환경 통과, 동�
 | 항목 | 규칙 |
 |---|---|
 | 새 세션 상태 `awaiting_input`('지시 대기') | 일하던 세션(진행 중·결정 대기·입력 대기)이 턴을 마치면(`Stop`·`StopFailure`, Esc로 멈춘 뒤의 `idle_prompt`, Codex `task_complete`·`turn_aborted`) 이 상태가 된다. 아직 일한 적 없는 유휴 세션은 턴 종료 신호가 와도 유휴 그대로 |
-| 벗어남 | 다음 프롬프트(`UserPromptSubmit`, Codex `task_started`)면 진행 중. 세션 종료면 완료. 24시간 소식이 없으면 완료로 목록에서 뺀다(유휴와 같음) |
+| 벗어남 | 다음 프롬프트(`UserPromptSubmit`, Codex `task_started`)면 진행 중. 세션 종료면 완료. 24시간 소식이 없으면 완료로 목록에서 뺀다 |
 | 스냅샷 | `awaiting_input`(지시 대기 세션 수) 추가 |
 | 앱(0.1.5) | 맨 위를 '진행·결정 대기·지시 대기' 세 칸으로(결정·지시 대기가 있으면 주황 강조). '내 지시를 기다리는 세션' 카드(○분 전 작업을 마침). 상시 알림 제목 `진행 N · 결정 대기 M · 지시 대기 K`, 상태바 아이콘은 결정 수 → 지시 대기 수 → 진행 수 순. 유휴는 '유휴'로 표시 |
 | 폰에서 지시하기 | 하지 않는다(대화형 세션에 프롬프트를 넣는 공식 외부 경로는 Remote Control·Channels뿐). 알아보는 데까지 |
-| 확인함(2026-11-26, 앱 0.2.2) | 지시 대기 카드의 '확인함'(여럿이면 '모두 확인함') → `POST /v1/sessions/{id}/ack` → 유휴로 돌려 지시 대기 수에서 뺀다. `updated_at`은 그대로(정리 기준 유지). 다음 턴을 마치면 다시 지시 대기 |
+| 확인함(2026-11-26, 앱 0.2.2) | 지시 대기 카드의 '확인함'(여럿이면 '모두 확인함') → `POST /v1/sessions/{id}/ack` → 유휴로 돌려 지시 대기 수에서 뺀다. `updated_at`은 그대로(정리 기준 유지). 다음 턴을 마치면 다시 지시 대기. **2026-12-02 변경**: 유휴 대신 완료로(아래 '확인한 세션 정리') |
 
 ### 4단계 일부: 기록 정리·등록 시도 제한(2026-11-26)
 
@@ -388,7 +388,7 @@ MVP 완료 조건: T01~T32(위 변경 포함) 통과, T31 실환경 통과, 동�
 | 훅 | 앱·CLI 공통 `~/.gemini/config/hooks.json`(작업 공간 `.agents/hooks.json`). 이벤트 `SessionStart`·`PreToolUse`·`PostToolUse`·`PreInvocation`·`PostInvocation`·`Stop`. 입력은 camelCase(`conversationId`, `workspacePaths`, `hookEventName`, Stop의 `terminationReason`·`fullyIdle`), timeout 초 단위 기본 30 |
 | 사용량 | 공식으로는 앱 설정 > Models, CLI `/usage`(대화형)뿐. 숫자를 읽는 내부 통로는 비공식이고, 포럼 답변상 개인 구독의 무인 자동 요청은 지원 대상이 아님 → 넣지 않음 |
 
-구현(앱 0.3.2): 제공자 이름 `antigravity`(폰 표시 "Gemini"). `notifier hook antigravity`가 `SessionStart`(유휴 등록)·`PreInvocation`(진행 중)·`Stop`(지시 대기. `fullyIdle` false면 이미 진행 중일 때만 진행 중 유지)만 반영하고 표준 출력에 늘 `{}`를 쓴다(결정 필드 없음 = 실행에 관여하지 않음). 진행 중 대화의 `PreInvocation`은 쓰지 않다가 10분이 지나면 관측 시각만 갱신해, 3시간 넘게 도는 작업이 유휴로 정리되지 않게 한다. `PreToolUse`는 `decision`이 필수라 쓰지 않는다. 제목은 작업 공간 폴더 이름, `lastUserInput`(프롬프트)은 읽지 않는다. 끝 이벤트가 없어 지시 대기·유휴 대화는 기존 규칙대로 하루 뒤 목록에서 빠진다.
+구현(앱 0.3.2): 제공자 이름 `antigravity`(폰 표시 "Gemini"). `notifier hook antigravity`가 `SessionStart`(유휴 등록)·`PreInvocation`(진행 중)·`Stop`(지시 대기. `fullyIdle` false면 이미 진행 중일 때만 진행 중 유지)만 반영하고 표준 출력에 늘 `{}`를 쓴다(결정 필드 없음 = 실행에 관여하지 않음). 진행 중 대화의 `PreInvocation`은 쓰지 않다가 10분이 지나면 관측 시각만 갱신해, 3시간 넘게 도는 작업이 유휴로 정리되지 않게 한다. `PreToolUse`는 `decision`이 필수라 쓰지 않는다. 제목은 작업 공간 폴더 이름, `lastUserInput`(프롬프트)은 읽지 않는다. 끝 이벤트가 없어 지시 대기 대화는 하루, 유휴 대화는 한 시간 뒤 목록에서 빠진다.
 
 실기(2026-12-01): 맥 **Gemini 앱**(`com.google.GeminiMacOS` 1.150, 안에 Antigravity 에이전트 `agy` 1.5.5, 앱 데이터 `~/.gemini/antigravity`)에서 전역 `~/.gemini/config/hooks.json`이 쓰임을 확인했다(앱을 다시 켠 뒤 대화 하나 → 진행 중 → 지시 대기, 앱 응답 정상). 원격 실행은 Antigravity 설정이 아니라 Gemini 앱 설정의 "Run tasks remotely from other devices".
 
@@ -397,3 +397,15 @@ MVP 완료 조건: T01~T32(위 변경 포함) 통과, T31 실환경 통과, 동�
 남은 확인: 폰 원격 실행으로 시작한 대화에도 훅이 도는지, 질문(`ask_question`)·권한 대기 때 `Stop`이 오는지.
 
 **Gemini 사용량**(2026-12-01, 앱 0.3.3): 사용자 선택은 '새로고침 버튼 때만 공식 명령'. 맥 Gemini 앱의 `agy`는 앱 밖에서 실행하면 따로 로그인이 필요(사용자가 터미널에서 한 번 로그인, 토큰은 키체인). `agy -p /usage` 출력은 탭 구분 네 칸(`Gemini Models` / `Five Hour Limit Remaining`·`Weekly Limit Remaining` / `99%` / ISO 초기화 시각), 약 6초, 모델 호출·대화 기록·훅 없음을 확인. Gemini 모델 줄만 5시간·주간 창으로 넣고(남은 비율 → 사용 비율), Antigravity 안의 Claude·GPT 모델 줄과 1970년 초기화(안 쓴 창) 시각은 뺀다. 서버 `--gemini-usage <agy>`: 시작 때도 읽지 않고 `POST /v1/usage/refresh`(수집기마다 깨움) 때만, 직전 읽기에서 20초 뒤까지 미룸. 로그인이 풀리면 agy가 60초 기다린 뒤 끝나므로 75초 제한, 폰에 "맥에서 agy 로그인이 필요해요".
+
+## 확인한 세션 정리(2026-12-02)
+
+문제: 폰에서 '확인함'을 누른 지시 대기 세션이 유휴로 바뀌어 '활성 세션' 목록에 하루 동안 '유휴'로 남았다. 끝 신호가 없는 Codex·Gemini 대화도 같은 식으로 쌓여, 실제로 하루에 유휴 17개가 목록에 보였다.
+
+| 항목 | 내용 |
+|---|---|
+| 확인함 | 지시 대기 → **완료**. 지시 대기 수와 목록에서 함께 빠진다. 같은 세션의 다음 턴(`UserPromptSubmit`, Codex `task_started`, Gemini `PreInvocation`)이 오면 완료에서 진행 중으로 되살아나고, 마치면 다시 지시 대기 |
+| 유휴 정리 | 유휴로 **1시간** 소식이 없으면 완료로 목록에서 뺀다(전에는 24시간). 유휴는 볼 것이 없는 세션이다. 진행 중이 3시간 조용해 유휴가 된 세션도 그 뒤 1시간이면 빠진다 |
+| 지시 대기 정리 | 그대로 24시간(내가 봐야 하는 세션이라 오래 둔다) |
+| 끝난 세션 기록 | 그대로 7일 뒤 지운다. 지운 뒤 같은 세션에 새 소식이 오면 새로 등록된다 |
+| 열린 결정 | 열린 결정이 남은 세션은 확인함·정리 모두 건드리지 않는다(결정 카드만 남고 세션이 숨는 일 방지) |

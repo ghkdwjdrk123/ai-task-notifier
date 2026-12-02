@@ -154,9 +154,12 @@ async fn awaiting_input_follows_turns() {
     h.send(ev(CLAUDE, "w", EventKind::TurnStarted)).await;
     let snap = h.svc.snapshot().await.unwrap();
     assert_eq!((snap.running, snap.awaiting_input), (1, 0));
-    // 지시 대기로 하루 넘게 두면 목록에서 빠진다
+    // 지시 대기는 유휴(1시간)와 달리 하루 동안 남고, 하루 넘게 두면 목록에서 빠진다
     h.send(ev(CLAUDE, "w", EventKind::TurnEnded)).await;
-    h.clock.advance(25 * 3600 * 1000);
+    h.clock.advance(23 * 3600 * 1000);
+    h.svc.sweep_sessions().await.unwrap();
+    assert_eq!(h.svc.snapshot().await.unwrap().awaiting_input, 1);
+    h.clock.advance(2 * 3600 * 1000);
     h.svc.sweep_sessions().await.unwrap();
     let snap = h.svc.snapshot().await.unwrap();
     assert_eq!(snap.awaiting_input, 0);
@@ -1021,13 +1024,18 @@ async fn stale_sessions_are_swept() {
         .await;
     h.send(ev(CLAUDE, "quiet", EventKind::TurnEnded)).await;
     // 3시간 동안 아무 소식 없음 → 진행 중이던 세션은 유휴로(열린 결정이 있는 세션은 그대로)
+    // (한 번도 일하지 않은 유휴 세션 quiet는 한 시간이 지났으니 함께 완료로)
     h.clock.advance(3 * 3600 * 1000 + 1);
-    assert_eq!(h.svc.sweep_sessions().await.unwrap(), 1);
+    assert_eq!(h.svc.sweep_sessions().await.unwrap(), 2);
     assert_eq!(h.counts().await, (0, 1));
     let brief = h.svc.session_brief(CLAUDE, "busy").await.unwrap().unwrap();
     assert_eq!(brief.state, SessionState::Idle);
-    // 유휴로 하루가 지나면 목록에서 빠진다
-    h.clock.advance(24 * 3600 * 1000 + 1);
+    let brief = h.svc.session_brief(CLAUDE, "quiet").await.unwrap().unwrap();
+    assert_eq!(brief.state, SessionState::Completed);
+    // 유휴로 한 시간이 지나면 목록에서 빠진다
+    h.clock.advance(3600 * 1000 - 1);
+    assert_eq!(h.svc.sweep_sessions().await.unwrap(), 0);
+    h.clock.advance(2);
     h.svc.sweep_sessions().await.unwrap();
     let names: Vec<_> = h
         .svc
@@ -1117,11 +1125,11 @@ async fn acknowledged_session_leaves_awaiting_count_until_next_turn() {
     assert_eq!(snap.awaiting_input, 1);
     let id = snap.sessions[0].id.clone();
     let v = snap.version;
-    // 확인함 → 유휴, 수에서 빠지고 화면이 갱신된다
+    // 확인함 → 완료, 수와 목록에서 함께 빠지고 화면이 갱신된다(유휴로 남아 쌓이지 않게)
     assert!(h.svc.acknowledge_session(&id).await.unwrap());
     let snap = h.svc.snapshot().await.unwrap();
     assert_eq!(snap.awaiting_input, 0);
-    assert_eq!(snap.sessions[0].state, SessionState::Idle);
+    assert!(snap.sessions.is_empty());
     assert!(snap.version > v);
     // 지시 대기가 아니면 아무것도 하지 않는다
     assert!(!h.svc.acknowledge_session(&id).await.unwrap());
@@ -1129,10 +1137,35 @@ async fn acknowledged_session_leaves_awaiting_count_until_next_turn() {
         h.svc.acknowledge_session("없음").await,
         Err(ServiceError::NotFound)
     ));
-    // 다음 턴을 마치면 다시 지시 대기
+    // 확인한 뒤 뒤늦게 오는 턴 종료 신호(맥의 입력 대기 알림)로는 되살아나지 않는다
+    h.send(ev(CLAUDE, "w", EventKind::TurnEnded)).await;
+    assert!(h.svc.snapshot().await.unwrap().sessions.is_empty());
+    // 다음 턴이 시작되면 같은 세션이 진행 중으로 되살아나고, 마치면 다시 지시 대기
     h.send(ev(CLAUDE, "w", EventKind::TurnStarted)).await;
+    let snap = h.svc.snapshot().await.unwrap();
+    assert_eq!((snap.running, snap.sessions.len()), (1, 1));
+    assert_eq!(snap.sessions[0].id, id);
     h.send(ev(CLAUDE, "w", EventKind::TurnEnded)).await;
     assert_eq!(h.svc.snapshot().await.unwrap().awaiting_input, 1);
+
+    // 열린 결정이 남은 지시 대기 세션은 확인함·정리로 숨기지 않는다
+    h.start(CLAUDE, "q").await;
+    h.decide("q", "r1", vec![q(QD, &["가", "나"])], None).await;
+    h.send(ev(CLAUDE, "q", EventKind::TurnEnded)).await;
+    let snap = h.svc.snapshot().await.unwrap();
+    let qid = snap
+        .sessions
+        .iter()
+        .find(|s| s.id != id)
+        .unwrap()
+        .id
+        .clone();
+    assert!(!h.svc.acknowledge_session(&qid).await.unwrap());
+    h.clock.advance(25 * 3600 * 1000);
+    h.svc.sweep_sessions().await.unwrap();
+    let snap = h.svc.snapshot().await.unwrap();
+    assert!(snap.sessions.iter().any(|s| s.id == qid));
+    assert!(snap.sessions.iter().all(|s| s.id != id), "결정 없는 세션은 정리됨");
 }
 
 #[tokio::test]

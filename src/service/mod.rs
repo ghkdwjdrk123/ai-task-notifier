@@ -312,7 +312,10 @@ pub struct SessionBrief {
 /// 진행 중·대기 상태로 이 시간(밀리초) 넘게 소식이 없으면 유휴로 본다(종료 신호를 놓친 세션).
 pub const SWEEP_ACTIVE_AFTER_MS: i64 = 3 * 3600 * 1000;
 /// 유휴로 이 시간 넘게 소식이 없으면 끝난 세션으로 보고 목록에서 뺀다.
-pub const SWEEP_IDLE_AFTER_MS: i64 = 24 * 3600 * 1000;
+/// 유휴는 볼 것이 없는 세션이라 오래 두면 목록만 쌓인다. 다음 턴이 오면 되살아난다.
+pub const SWEEP_IDLE_AFTER_MS: i64 = 3600 * 1000;
+/// 지시 대기로 이 시간 넘게 소식이 없으면 끝난 세션으로 보고 목록에서 뺀다.
+pub const SWEEP_AWAITING_AFTER_MS: i64 = 24 * 3600 * 1000;
 /// 끝난 결정(질문·실행 내용·답)을 두는 기간.
 pub const DECISION_RETAIN_MS: i64 = 24 * 3600 * 1000;
 /// 끝난 세션(제목·상태)을 두는 기간.
@@ -378,7 +381,8 @@ impl Service {
         Ok(())
     }
 
-    /// 폰의 '확인함': 지시 대기 세션을 유휴로 돌려 지시 대기 수에서 뺀다.
+    /// 폰의 '확인함': 지시 대기 세션을 끝난 세션(완료)으로 돌려 지시 대기 수와 목록에서 뺀다.
+    /// 유휴로 두면 '활성 세션' 목록에 하루 동안 남아 쌓였다.
     /// 다음 턴이 시작되면 다시 진행 중 → 턴을 마치면 다시 지시 대기가 된다.
     /// 지시 대기가 아니면 아무것도 하지 않는다. 없는 세션이면 NotFound.
     pub async fn acknowledge_session(&self, id: &str) -> Result<bool, ServiceError> {
@@ -394,10 +398,19 @@ impl Service {
             return Ok(false);
         }
         // updated_at은 그대로 둔다(마지막 작업 시각·정리 기준)
-        sqlx::query("UPDATE sessions SET state = 'idle' WHERE id = ? AND state = 'awaiting_input'")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        // 열린 결정이 남은 세션은 숨기지 않는다(결정 카드만 남고 세션이 사라지지 않게)
+        let n = sqlx::query(
+            "UPDATE sessions SET state = 'completed' WHERE id = ? AND state = 'awaiting_input' \
+             AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.session_id = sessions.id \
+                             AND d.state IN ('open','sending','confirming'))",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if n == 0 {
+            return Ok(false);
+        }
         bump_version(&mut tx).await?;
         tx.commit().await?;
         Ok(true)
@@ -484,7 +497,7 @@ impl Service {
         Ok((d + s) as usize)
     }
 
-    /// 종료 신호를 놓친 세션 정리: 오래 조용한 진행·대기 세션은 유휴로, 오래된 유휴 세션은 완료로.
+    /// 종료 신호를 놓친 세션 정리: 오래 조용한 진행·대기 세션은 유휴로, 한 시간 조용한 유휴·하루 조용한 지시 대기 세션은 완료로.
     /// 열린 결정이 있는 세션은 건드리지 않는다. 바꾼 세션 수.
     pub async fn sweep_sessions(&self) -> Result<usize> {
         let now = self.now();
@@ -501,10 +514,14 @@ impl Service {
         .await?
         .rows_affected();
         let b = sqlx::query(
-            "UPDATE sessions SET state = 'completed', updated_at = ? WHERE state IN ('idle','awaiting_input') AND updated_at < ?",
+            "UPDATE sessions SET state = 'completed', updated_at = ? \
+             WHERE ((state = 'idle' AND updated_at < ?) OR (state = 'awaiting_input' AND updated_at < ?)) \
+             AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.session_id = sessions.id \
+                             AND d.state IN ('open','sending','confirming'))",
         )
         .bind(now)
         .bind(now - SWEEP_IDLE_AFTER_MS)
+        .bind(now - SWEEP_AWAITING_AFTER_MS)
         .execute(&mut *tx)
         .await?
         .rows_affected();
