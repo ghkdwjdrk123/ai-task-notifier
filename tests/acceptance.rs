@@ -1169,6 +1169,50 @@ async fn acknowledged_session_leaves_awaiting_count_until_next_turn() {
 }
 
 #[tokio::test]
+async fn user_prompt_clears_earlier_awaiting_sessions() {
+    let h = harness().await;
+    let state = |s: &'static str| {
+        let svc = &h.svc;
+        async move {
+            svc.session_brief(CLAUDE, s)
+                .await
+                .unwrap()
+                .map(|b| b.state)
+        }
+    };
+    // a·b는 턴을 마쳐 지시 대기, q는 열린 결정을 남긴 채 지시 대기
+    for s in ["a", "b"] {
+        h.start(CLAUDE, s).await;
+        h.send(ev(CLAUDE, s, EventKind::TurnEnded)).await;
+    }
+    h.start(CLAUDE, "q").await;
+    h.decide("q", "r1", vec![q(QD, &["가", "나"])], None).await;
+    h.send(ev(CLAUDE, "q", EventKind::TurnEnded)).await;
+    assert_eq!(h.svc.snapshot().await.unwrap().awaiting_input, 3);
+    h.clock.advance(1000);
+    // 사용자 지시가 아닌 턴 재개(백그라운드 에이전트 등)로는 정리하지 않는다
+    h.send(ev(CLAUDE, "c", EventKind::TurnStarted)).await;
+    assert_eq!(h.svc.snapshot().await.unwrap().awaiting_input, 3);
+    // 다른 세션에서 새 지시 → 그 전에 끝난 지시 대기는 정리(열린 결정이 있는 q는 남김)
+    h.send(ev(CLAUDE, "d", EventKind::UserPrompt)).await;
+    assert_eq!(state("a").await, Some(SessionState::Completed));
+    assert_eq!(state("b").await, Some(SessionState::Completed));
+    assert_eq!(state("q").await, Some(SessionState::AwaitingInput));
+    assert_eq!(state("d").await, Some(SessionState::Running));
+    let snap = h.svc.snapshot().await.unwrap();
+    assert_eq!(snap.awaiting_input, 1);
+    assert!(snap.sessions.iter().all(|s| s.title != "a" && s.title != "b"));
+    // d가 턴을 마친 뒤 같은 세션에 다시 지시하면 자기 자신은 정리 대상이 아니다
+    h.send(ev(CLAUDE, "d", EventKind::TurnEnded)).await;
+    h.clock.advance(1000);
+    h.send(ev(CLAUDE, "d", EventKind::UserPrompt)).await;
+    assert_eq!(state("d").await, Some(SessionState::Running));
+    // 정리된 세션도 다음 지시가 오면 되살아난다
+    h.send(ev(CLAUDE, "a", EventKind::UserPrompt)).await;
+    assert_eq!(state("a").await, Some(SessionState::Running));
+}
+
+#[tokio::test]
 async fn sessions_report_state_since_and_created_at() {
     let h = harness().await;
     h.start(CLAUDE, "w").await;

@@ -290,12 +290,31 @@ impl Service {
             _ => {}
         }
 
+        // 하위 작업의 활동은 이미 있는 상위 세션의 관측 시각만 갱신한다(모르는 세션을 자리표시자 제목으로 만들지 않음)
+        if matches!(ev.kind, EventKind::SubagentActivity) {
+            sqlx::query(
+                "UPDATE sessions SET updated_at = ? WHERE provider = ? AND provider_session_id = ?",
+            )
+            .bind(now)
+            .bind(&ev.provider)
+            .bind(&ev.session_id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(IngestResult {
+                duplicate: false,
+                changed: false,
+                new_decision: None,
+            });
+        }
         let (sid, state, created) = ensure_session(&mut tx, ev, now).await?;
         let mut changed = created;
         let mut new_decision = None;
 
         match &ev.kind {
-            EventKind::Heartbeat | EventKind::UsageReported { .. } => unreachable!(),
+            EventKind::Heartbeat
+            | EventKind::UsageReported { .. }
+            | EventKind::SubagentActivity => unreachable!(),
             EventKind::SessionStarted { title } => {
                 let t: String = title.trim().chars().take(MAX_TITLE).collect();
                 if !created && !t.is_empty() {
@@ -318,11 +337,28 @@ impl Service {
                     changed = true;
                 }
             }
-            EventKind::TurnStarted => {
+            EventKind::TurnStarted | EventKind::UserPrompt => {
                 let next = active_state(&mut tx, &sid).await?;
                 if state != next {
                     set_session(&mut tx, &sid, next, now).await?;
                     changed = true;
+                }
+                if matches!(ev.kind, EventKind::UserPrompt) {
+                    // 새 지시 전에 턴을 마친 다른 세션의 지시 대기 → 완료(목록에서 뺌, 다음 턴이 오면 되살아남).
+                    // 열린 결정이 남은 세션은 그대로 둔다.
+                    let n = sqlx::query(
+                        "UPDATE sessions SET state = 'completed' \
+                         WHERE state = 'awaiting_input' AND id <> ? \
+                         AND COALESCE(state_since, updated_at) < ? \
+                         AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.session_id = sessions.id \
+                                         AND d.state IN ('open','sending','confirming'))",
+                    )
+                    .bind(&sid)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                    changed |= n > 0;
                 }
             }
             EventKind::TurnEnded => {
@@ -336,14 +372,6 @@ impl Service {
                     set_session(&mut tx, &sid, SessionState::AwaitingInput, now).await?;
                     changed = true;
                 }
-            }
-            EventKind::SubagentActivity => {
-                // 상위 세션에 포함: 수는 그대로, 관측 시각만 갱신
-                sqlx::query("UPDATE sessions SET updated_at = ? WHERE id = ?")
-                    .bind(now)
-                    .bind(&sid)
-                    .execute(&mut *tx)
-                    .await?;
             }
             EventKind::PermissionRequested { .. } => {
                 // 폰으로 답할 결정이 열려 있으면 '결정 대기'를 유지한다(같은 창의 맥 알림이 뒤따라 와도)

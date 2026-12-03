@@ -61,6 +61,23 @@ fn has_background_agent(input: &Value) -> bool {
         })
 }
 
+/// 앱이 프롬프트 자리에 넣는 자동 알림의 머리말(백그라운드 작업 완료, 다른 세션 소식 등).
+const CLAUDE_AUTOMATIC_PROMPTS: &[&str] = &[
+    "<task-notification>",
+    "<side-sessions-event>",
+    "<ci-monitor-event>",
+    "<system-reminder>",
+];
+
+/// `UserPromptSubmit`의 프롬프트가 앱이 넣은 자동 알림인지. 머리말만 보고, 내용은 저장하지 않는다.
+fn claude_prompt_is_automatic(input: &Value) -> bool {
+    input
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim_start)
+        .is_some_and(|p| CLAUDE_AUTOMATIC_PROMPTS.iter().any(|t| p.starts_with(t)))
+}
+
 /// Claude Code 훅 입력 → 할 일. `session_id`가 없으면 무시.
 pub fn claude_hook_action(input: &Value) -> (Option<String>, HookAction) {
     let sid = input
@@ -76,7 +93,11 @@ pub fn claude_hook_action(input: &Value) -> (Option<String>, HookAction) {
         "SessionStart" => HookAction::Ingest(vec![EventKind::SessionStarted {
             title: title_from_cwd(cwd),
         }]),
-        "UserPromptSubmit" => HookAction::Ingest(vec![EventKind::TurnStarted]),
+        // 백그라운드 작업 완료 알림 등 앱이 넣는 프롬프트는 사용자 지시가 아니다(턴 재개만)
+        "UserPromptSubmit" if claude_prompt_is_automatic(input) => {
+            HookAction::Ingest(vec![EventKind::TurnStarted])
+        }
+        "UserPromptSubmit" => HookAction::Ingest(vec![EventKind::UserPrompt]),
         // 턴은 끝났어도 백그라운드 에이전트가 돌고 있으면 그 결과로 곧 다시 이어지므로 '진행 중'
         "Stop" if has_background_agent(input) => HookAction::Ingest(vec![EventKind::TurnStarted]),
         "Stop" | "StopFailure" => HookAction::Ingest(vec![EventKind::TurnEnded]),
@@ -358,6 +379,10 @@ pub async fn run_antigravity_hook(svc: &Service, input: &str) -> Result<()> {
         } else {
             kinds = vec![EventKind::SubagentActivity];
         }
+    }
+    // 여기까지 남은 PreInvocation = 쉬던 대화의 새 턴 = 사용자의 새 지시
+    if ev_name == "PreInvocation" && matches!(kinds.as_slice(), [EventKind::TurnStarted]) {
+        kinds = vec![EventKind::UserPrompt];
     }
     // 대화 시작의 폴더 이름 대신 앱의 제목
     if let Some(t) = &want_title {
@@ -676,6 +701,24 @@ pub struct CodexFile {
     line_no: u64,
     session_id: Option<String>,
     awaiting_approval: bool,
+    /// Codex가 스스로 만든 하위 스레드(실행 검토 guardian_review 등): 이벤트를 상위 스레드의 활동으로만 반영
+    subagent: bool,
+}
+
+/// session_meta가 하위 스레드면 상위 스레드 ID.
+fn codex_parent_thread(meta: &Value) -> Option<String> {
+    let parent = meta
+        .get("parent_thread_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    // thread_source는 값이 여러 가지일 수 있어(cli 등) 판정에 쓰지 않는다
+    let is_sub = meta.get("source").and_then(|s| s.get("subagent")).is_some();
+    match parent {
+        Some(p) => Some(p.to_string()),
+        // 상위를 모르는 하위 스레드는 빈 문자열(이벤트를 버림)
+        None if is_sub => Some(String::new()),
+        None => None,
+    }
 }
 
 /// Codex 기록 한 줄 → 이벤트. 세션 ID는 파일 첫 줄(session_meta)에서 얻는다.
@@ -685,7 +728,17 @@ pub fn codex_line_events(line: &Value, st: &mut CodexFile) -> Vec<EventKind> {
     if ty == "session_meta" {
         // 이어 붙은 기록(fork·resume)의 두 번째 session_meta로 세션 ID가 바뀌지 않게
         if st.session_id.is_none() {
-            st.session_id = p.get("id").and_then(Value::as_str).map(str::to_string);
+            match codex_parent_thread(&p) {
+                Some(parent) => {
+                    st.subagent = true;
+                    st.session_id = Some(parent).filter(|s| !s.is_empty());
+                }
+                None => st.session_id = p.get("id").and_then(Value::as_str).map(str::to_string),
+            }
+        }
+        // 하위 스레드는 따로 세션으로 세우지 않는다(상위 스레드 제목도 건드리지 않음)
+        if st.subagent {
+            return vec![];
         }
         let cwd = p.get("cwd").and_then(Value::as_str).unwrap_or("");
         return vec![EventKind::SessionStarted {
@@ -697,7 +750,15 @@ pub fn codex_line_events(line: &Value, st: &mut CodexFile) -> Vec<EventKind> {
     }
     let pty = p.get("type").and_then(Value::as_str).unwrap_or("");
     match pty {
-        "task_started" => vec![EventKind::TurnStarted],
+        // 하위 스레드의 턴은 상위 스레드가 일하는 중이라는 표시일 뿐(상위의 지시 대기·진행 수를 바꾸지 않음)
+        "task_started" | "task_complete" | "turn_aborted" if st.subagent => {
+            vec![EventKind::SubagentActivity]
+        }
+        // 하위 스레드의 승인 요청은 상위 상태로 옮기지 않는다(해제 신호가 상위와 섞임)
+        t if st.subagent && (t.ends_with("approval_request") || t == "request_user_input") => {
+            vec![]
+        }
+        "task_started" => vec![EventKind::UserPrompt],
         "task_complete" | "turn_aborted" => {
             st.awaiting_approval = false;
             vec![EventKind::TurnEnded]
@@ -767,6 +828,9 @@ pub struct CodexWatcher {
     bootstrapped: bool,
     last_heartbeat: Option<std::time::Instant>,
 }
+
+/// Codex 턴 시작 줄을 이 시간(밀리초) 안에 읽었을 때만 새 지시로 본다.
+const CODEX_PROMPT_FRESH_MS: i64 = 2 * 60_000;
 
 /// 이 시간 안에 바뀐 기록 파일만 읽는다(옛 세션은 무시).
 const CODEX_RECENT: Duration = Duration::from_secs(6 * 3600);
@@ -894,10 +958,19 @@ impl CodexWatcher {
             let Ok(v) = serde_json::from_str::<Value>(&text) else {
                 continue;
             };
-            for (i, kind) in codex_line_events(&v, st).into_iter().enumerate() {
+            // 서버 재시작 등으로 늦게 읽은 줄의 턴 시작은 지금의 새 지시가 아니다(정리 기준이 어긋남)
+            let stale = v
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                .is_none_or(|t| svc.now() - t.timestamp_millis() > CODEX_PROMPT_FRESH_MS);
+            for (i, mut kind) in codex_line_events(&v, st).into_iter().enumerate() {
                 let Some(sid) = st.session_id.clone() else {
                     continue;
                 };
+                if stale && kind == EventKind::UserPrompt {
+                    kind = EventKind::TurnStarted;
+                }
                 let ev = ProviderEvent {
                     provider: CODEX.into(),
                     session_id: sid,
@@ -1170,7 +1243,19 @@ mod tests {
         );
         assert_eq!(
             claude_hook_action(&base("UserPromptSubmit")).1,
+            HookAction::Ingest(vec![EventKind::UserPrompt])
+        );
+        // 백그라운드 작업 완료 알림이 프롬프트로 들어오면 턴 재개일 뿐 새 지시가 아니다
+        let mut note = base("UserPromptSubmit");
+        note["prompt"] = json!("\n<task-notification>\n<task-id>x</task-id>");
+        assert_eq!(
+            claude_hook_action(&note).1,
             HookAction::Ingest(vec![EventKind::TurnStarted])
+        );
+        note["prompt"] = json!("이 <task-notification> 태그가 뭐야?");
+        assert_eq!(
+            claude_hook_action(&note).1,
+            HookAction::Ingest(vec![EventKind::UserPrompt])
         );
         assert_eq!(
             claude_hook_action(&base("StopFailure")).1,
@@ -1234,7 +1319,7 @@ mod tests {
         let started = json!({"type": "event_msg", "payload": {"type": "task_started"}});
         assert_eq!(
             codex_line_events(&started, &mut st),
-            vec![EventKind::TurnStarted]
+            vec![EventKind::UserPrompt]
         );
         let approval = json!({"type": "event_msg", "payload": {"type": "exec_approval_request"}});
         assert!(matches!(
@@ -1265,6 +1350,42 @@ mod tests {
         );
         let msg = json!({"type": "response_item", "payload": {"type": "message"}});
         assert!(codex_line_events(&msg, &mut st).is_empty());
+    }
+
+    #[test]
+    fn codex_subagent_threads_count_as_parent_activity() {
+        // Codex가 스스로 만든 실행 검토 스레드: 상위 스레드의 활동으로만
+        let mut st = CodexFile::default();
+        let meta = json!({"type": "session_meta", "payload": {"id": "g-1", "cwd": "/w/x",
+            "thread_source": "guardian_review", "source": {"subagent": {"other": "guardian"}},
+            "parent_thread_id": "c-1"}});
+        assert!(codex_line_events(&meta, &mut st).is_empty());
+        assert_eq!(st.session_id.as_deref(), Some("c-1"));
+        for t in ["task_started", "task_complete", "turn_aborted"] {
+            let l = json!({"type": "event_msg", "payload": {"type": t}});
+            assert_eq!(codex_line_events(&l, &mut st), vec![EventKind::SubagentActivity]);
+        }
+        // 이어 붙은 기록의 두 번째 session_meta도 상위 제목을 바꾸지 않는다
+        assert!(codex_line_events(&meta, &mut st).is_empty());
+        // 하위 스레드의 승인 요청은 상위로 옮기지 않는다
+        let ap = json!({"type": "event_msg", "payload": {"type": "exec_approval_request"}});
+        assert!(codex_line_events(&ap, &mut st).is_empty());
+        // 상위를 모르는 하위 스레드는 버린다
+        let mut st = CodexFile::default();
+        let meta = json!({"type": "session_meta", "payload": {"id": "g-2", "thread_source": "guardian_review",
+            "source": {"subagent": {"other": "guardian"}}}});
+        codex_line_events(&meta, &mut st);
+        assert_eq!(st.session_id, None);
+        // thread_source만 낯선 값(예: cli)이면 사용자 스레드로 본다
+        let mut st = CodexFile::default();
+        let meta = json!({"type": "session_meta", "payload": {"id": "c-3", "thread_source": "cli", "source": "cli"}});
+        assert_eq!(codex_line_events(&meta, &mut st).len(), 1);
+        assert_eq!((st.session_id.as_deref(), st.subagent), (Some("c-3"), false));
+        // 사용자 스레드는 그대로
+        let mut st = CodexFile::default();
+        let meta = json!({"type": "session_meta", "payload": {"id": "c-2", "thread_source": "user", "source": "vscode"}});
+        assert_eq!(codex_line_events(&meta, &mut st).len(), 1);
+        assert_eq!((st.session_id.as_deref(), st.subagent), (Some("c-2"), false));
     }
 
     #[test]

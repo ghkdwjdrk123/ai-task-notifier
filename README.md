@@ -59,7 +59,7 @@ Antigravity(Gemini) 전역 훅 `~/.gemini/config/hooks.json`(앱·CLI 공통). �
 | 이벤트 | 반영 |
 |---|---|
 | `SessionStart` | 대화 등록(유휴) |
-| `PreInvocation` | 진행 중(같은 턴에서 여러 번 와도 10분에 한 번만 기록) |
+| `PreInvocation` | 진행 중(같은 턴에서 여러 번 와도 10분에 한 번만 기록). 쉬던 대화의 첫 호출은 새 지시로 보고 다른 세션의 이전 지시 대기를 정리 |
 | `Stop` | 지시 대기. `fullyIdle`이 false면 이미 진행 중일 때만 진행 중 유지 |
 
 Antigravity는 실행 권한 요청 전용 훅이 없어 '입력 대기'는 알 수 없다. 사용량은 공식 CLI 명령 `agy /usage`를 폰의 새로고침 때만 실행해 읽는다. 폰에서 Gemini 작업을 이어 가는 것은 Antigravity 앱의 공식 원격 제어(설정 > Application > Enable Remote Control, antigravity.google.com)로 한다.
@@ -183,7 +183,7 @@ echo '{"provider":"demo","session_id":"m1","event_id":"e1","type":"turn_started"
 
 인증: 앱은 등록 때 `token_in_body: true`로 토큰을 받아 `Authorization: Bearer`로 보냅니다. 브라우저는 쿠키를 쓰며, 쿠키를 실은 쓰기 요청은 `Origin`이 `--allowed-origin` 중 하나여야 합니다. 오류는 `{error, message}` JSON입니다.
 
-제공자 이벤트(`notifier ingest` 입력, JSON 한 줄에 하나): `session_started`·`turn_started`·`turn_ended`·`subagent_activity`·`permission_requested`·`permission_resolved`·`decision_requested`·`decision_withdrawn`·`decision_answered_elsewhere`·`session_ended`·`heartbeat`·`usage_reported`. 형식은 `src/model.rs`의 `EventKind`.
+제공자 이벤트(`notifier ingest` 입력, JSON 한 줄에 하나): `session_started`·`turn_started`·`user_prompt`(새 지시: 그 전에 끝난 다른 세션의 지시 대기를 정리)·`turn_ended`·`subagent_activity`(이미 있는 세션에만)·`permission_requested`·`permission_resolved`·`decision_requested`·`decision_withdrawn`·`decision_answered_elsewhere`·`session_ended`·`heartbeat`·`usage_reported`. 형식은 `src/model.rs`의 `EventKind`.
 
 ## 0단계 시험 코드 실행
 

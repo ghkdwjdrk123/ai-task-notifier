@@ -2,8 +2,9 @@
 
 mod common;
 
+use ai_task_notifier::clock::Clock;
 use ai_task_notifier::collect::{self, CodexWatcher};
-use ai_task_notifier::model::SessionState;
+use ai_task_notifier::model::{EventKind, SessionState};
 use common::*;
 use std::io::Write;
 
@@ -195,6 +196,57 @@ async fn codex_watcher_reads_new_lines_once() {
 }
 
 #[tokio::test]
+async fn codex_fresh_user_turn_clears_other_awaiting_but_replays_and_subthreads_do_not() {
+    let h = harness().await;
+    let now = |off: i64| {
+        chrono::DateTime::from_timestamp_millis(h.clock.now_ms() + off)
+            .unwrap()
+            .to_rfc3339()
+    };
+    h.start(collect::CLAUDE, "other").await;
+    h.send(ev(collect::CLAUDE, "other", EventKind::TurnEnded)).await;
+    h.clock.advance(1000);
+    let home = tempfile::tempdir().unwrap();
+    let day = home.path().join("sessions/2026/12/03");
+    std::fs::create_dir_all(&day).unwrap();
+    // 늦게 읽은(오래된) 턴 시작: 새 지시로 보지 않는다
+    let f = day.join("rollout-2026-12-03T10-00-00-main.jsonl");
+    let mut file = std::fs::File::create(&f).unwrap();
+    write!(file, "{}", line(serde_json::json!({"type": "session_meta", "payload": {"id": "cx-main", "cwd": "/w/main", "thread_source": "user"}}))).unwrap();
+    write!(file, "{}", line(serde_json::json!({"timestamp": now(-10 * 60_000), "type": "event_msg", "payload": {"type": "task_started"}}))).unwrap();
+    drop(file);
+    // Codex가 만든 검토 스레드: 상위의 활동일 뿐 따로 세션을 세우지 않는다
+    let g = day.join("rollout-2026-12-03T10-00-01-guard.jsonl");
+    let mut file = std::fs::File::create(&g).unwrap();
+    write!(file, "{}", line(serde_json::json!({"type": "session_meta", "payload": {"id": "cx-guard", "cwd": "/w/main",
+        "thread_source": "guardian_review", "source": {"subagent": {"other": "guardian"}}, "parent_thread_id": "cx-main"}}))).unwrap();
+    write!(file, "{}", line(serde_json::json!({"timestamp": now(0), "type": "event_msg", "payload": {"type": "task_started"}}))).unwrap();
+    write!(file, "{}", line(serde_json::json!({"timestamp": now(0), "type": "event_msg", "payload": {"type": "task_complete"}}))).unwrap();
+    drop(file);
+    let mut w = CodexWatcher::new(home.path());
+    w.poll(&h.svc).await.unwrap();
+    let other = || async {
+        h.svc
+            .session_brief(collect::CLAUDE, "other")
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    assert_eq!(other().await, SessionState::AwaitingInput);
+    assert!(h.svc.session_brief(collect::CODEX, "cx-guard").await.unwrap().is_none());
+    let main = h.svc.session_brief(collect::CODEX, "cx-main").await.unwrap().unwrap();
+    assert_eq!((main.state, main.title.as_str()), (SessionState::Running, "main"));
+    // 방금 쓴 턴 시작 = 새 지시 → 다른 세션의 지시 대기 정리
+    let mut file = std::fs::OpenOptions::new().append(true).open(&f).unwrap();
+    write!(file, "{}", line(serde_json::json!({"timestamp": now(-1000), "type": "event_msg", "payload": {"type": "task_complete"}}))).unwrap();
+    write!(file, "{}", line(serde_json::json!({"timestamp": now(0), "type": "event_msg", "payload": {"type": "task_started"}}))).unwrap();
+    drop(file);
+    w.poll(&h.svc).await.unwrap();
+    assert_eq!(other().await, SessionState::Completed);
+}
+
+#[tokio::test]
 async fn session_title_follows_transcript_custom_title() {
     let h = harness().await;
     let dir = tempfile::tempdir().unwrap();
@@ -364,6 +416,31 @@ async fn antigravity_hook_registers_unseen_conversation_running() {
         .unwrap()
         .unwrap();
     assert_eq!((b.state, b.title.as_str()), (SessionState::Running, "from-cwd"));
+}
+
+#[tokio::test]
+async fn antigravity_new_turn_clears_other_awaiting_sessions() {
+    let h = harness().await;
+    let svc = &h.svc;
+    // 다른 세션(Claude)이 턴을 마쳐 지시 대기
+    h.start("claude-code", "other").await;
+    h.send(ev("claude-code", "other", EventKind::TurnEnded)).await;
+    h.clock.advance(1000);
+    // Gemini에서 새 턴(PreInvocation) → 사용자의 새 지시로 보고 정리
+    collect::run_antigravity_hook(svc, &ag_hook("PreInvocation", serde_json::json!({})))
+        .await
+        .unwrap();
+    let b = svc.session_brief("claude-code", "other").await.unwrap().unwrap();
+    assert_eq!(b.state, SessionState::Completed);
+    // 같은 턴 안의 다음 모델 호출은 새 지시가 아니다
+    h.start("claude-code", "other2").await;
+    h.send(ev("claude-code", "other2", EventKind::TurnEnded)).await;
+    h.clock.advance(1000);
+    collect::run_antigravity_hook(svc, &ag_hook("PreInvocation", serde_json::json!({})))
+        .await
+        .unwrap();
+    let b = svc.session_brief("claude-code", "other2").await.unwrap().unwrap();
+    assert_eq!(b.state, SessionState::AwaitingInput);
 }
 
 /// Antigravity 앱 데이터 폴더 모양을 흉내 낸다: <app>/brain/<id>, <app>/conversation_summaries.db
